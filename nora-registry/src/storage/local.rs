@@ -10,7 +10,9 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::{FileMeta, Result, StorageBackend, StorageError};
+use super::{
+    ConditionalCreate, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
+};
 use crate::hash_pin_store::HashPinStore;
 
 /// The hash-pin sidecar is backend bookkeeping, not a stored artifact: it is
@@ -142,15 +144,119 @@ fn open_staging(_root: &Path) -> std::io::Result<Staging> {
     ))
 }
 
-/// The directory a listing names must be readable: a listing that silently skipped it would
-/// answer "nothing here" for files that are there (a published npm package would read as
-/// unpublished). A directory deeper down that cannot be read is still skipped, as before.
-fn readable_listing_root(root: &Path) -> std::result::Result<(), StorageError> {
-    match std::fs::read_dir(root) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(StorageError::Io(e)),
+/// A listing that could not read `path` (under `base`): it fails, naming the directory to the
+/// operator but not in its message.
+fn listing_incomplete(path: &Path, base: &Path, e: &std::io::Error) -> StorageError {
+    let rel = path
+        .strip_prefix(base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    StorageError::ListIncomplete {
+        dir: if rel.is_empty() { ".".to_string() } else { rel },
+        kind: e.kind(),
+        cause: None,
     }
+}
+
+/// Walk the store at `base` for the keys that start with `prefix` ([`walk_listing`] from the
+/// directory the prefix names). The store must be there: a store directory that is missing,
+/// unresolvable (a dangling link, however the path is spelled) or not a directory fails every
+/// listing rather than read as an empty store. The server creates its store directory at
+/// start, so a missing one is a fault here, not a fresh install. A missing directory under the
+/// store is nothing to list, as before.
+fn walk_store(
+    base: &Path,
+    prefix: &str,
+    found: &mut dyn FnMut(String, &std::fs::Metadata),
+) -> std::result::Result<(), StorageError> {
+    match std::fs::metadata(base) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(StorageError::ListIncomplete {
+                dir: ".".to_string(),
+                kind: std::io::ErrorKind::NotADirectory,
+                cause: None,
+            })
+        }
+        Err(e) => return Err(listing_incomplete(base, base, &e)),
+    }
+    match list_root(base, prefix) {
+        Some(root) => walk_listing(&root, base, prefix, found),
+        None => Ok(()),
+    }
+}
+
+/// Walk `dir` (`base` or a directory under it) for the stored keys that start with `prefix`,
+/// handing each to `found` with its metadata. The walk is the check: a directory it enters
+/// that cannot be read, an entry that cannot be read, and the metadata of an entry it returns or
+/// descends into that cannot be read all fail the listing rather than leave out what may be
+/// stored there. Only what is not there is nothing: a missing directory, a path through a
+/// stored file, an entry gone between being read and examined.
+///
+/// What the prefix rules out by name is passed before any I/O and never examined: an entry that
+/// can neither be a key under `prefix` nor a directory holding one (a neighbour of a partial
+/// prefix's last segment). So is what is not a key: the staging directory at the root, the pin
+/// file and the signing key — whose directory (`.signing/`, not a file named `.signing`) is not
+/// entered, so a listing never reads the secret's directory.
+fn walk_listing(
+    dir: &Path,
+    base: &Path,
+    prefix: &str,
+    found: &mut dyn FnMut(String, &std::fs::Metadata),
+) -> std::result::Result<(), StorageError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing directory under the store is nothing to list. The store itself is not: it
+        // was checked before the walk, and may be gone since (a link replaced by its operator).
+        Err(e) if is_missing(&e) => {
+            if dir != base && std::fs::metadata(base).is_ok_and(|m| m.is_dir()) {
+                return Ok(());
+            }
+            return Err(listing_incomplete(base, base, &e));
+        }
+        Err(e) => return Err(listing_incomplete(dir, base, &e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| listing_incomplete(dir, base, &e))?;
+        let path = entry.path();
+        if is_staging_dir(&path, base) {
+            continue;
+        }
+        let Ok(rel_path) = path.strip_prefix(base) else {
+            continue;
+        };
+        let key = rel_path.to_string_lossy().replace('\\', "/");
+        // Windows 写入时 key_to_path 把非法文件名字符转义（见 encode_windows_key），
+        // 列出时反转义，与写入对称；仅 Windows 生效，读写天然一致。
+        #[cfg(not(unix))]
+        let key = decode_windows_key(&key);
+        if key == PIN_FILE || super::is_reserved_signing_key(&key) {
+            continue;
+        }
+        let is_key = prefix.is_empty() || key.starts_with(prefix);
+        let holds_keys = is_key || prefix.starts_with(&format!("{key}/"));
+        if !holds_keys {
+            continue;
+        }
+        // Symlink-following, as `stat` is.
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if is_missing(&e) => continue,
+            Err(e) => return Err(listing_incomplete(&path, base, &e)),
+        };
+        if metadata.is_file() {
+            if is_key {
+                found(key, &metadata);
+            }
+        } else if metadata.is_dir() {
+            // The signing key's own directory is not entered; a file of that name is a key.
+            if super::is_reserved_signing_key(&format!("{key}/")) {
+                continue;
+            }
+            walk_listing(&path, base, prefix, found)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove the staging directories of dead instances: those whose lock can be taken,
@@ -207,6 +313,74 @@ fn remove_dead_staging(staging_root: &Path) {
     }
 }
 
+/// Whether a process other than this one holds the lock of a staging directory under
+/// `root` (#988). Every server holds its own from start to exit (see [`Staging`]) and the
+/// kernel drops it with the process, so a server killed by SIGKILL leaves a directory whose
+/// lock anyone can take: a dead server never reads as running, and no heartbeat can go
+/// stale. `own` is this process's staging directory, whose lock it holds itself.
+///
+/// The probe takes a shared lock and drops it at once; it never removes anything. `.new-*`
+/// directories are skipped: one belongs to a server between creating its lock file and
+/// locking it, and a probe holding that lock then would make the server start without
+/// staging. A starting server's sweep can find a dead directory's lock held by a probe for
+/// that instant and leave the directory for its next start. A lock that cannot be tested
+/// makes the answer [`ServerPresence::Unknown`] unless another one is held.
+#[cfg(unix)]
+fn staging_presence(root: &Path, own: Option<&Path>) -> ServerPresence {
+    use rustix::fs::{flock, FlockOperation};
+    let entries = match std::fs::read_dir(root.join(crate::validation::STAGING_DIR)) {
+        Ok(entries) => entries,
+        // No staging at all: no server started here. A staging path that is not a directory
+        // says nothing: a server whose staging failed runs without one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ServerPresence::NotRunning,
+        Err(_) => return ServerPresence::Unknown,
+    };
+    let mut presence = ServerPresence::NotRunning;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            presence = ServerPresence::Unknown;
+            continue;
+        };
+        // `DirEntry::metadata` does not follow symlinks.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // Removed since the listing: a dead owner's (see [`Staging`]).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                presence = ServerPresence::Unknown;
+                continue;
+            }
+        };
+        let dir = entry.path();
+        if !meta.is_dir()
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_NEW_PREFIX)
+            || own == Some(dir.as_path())
+        {
+            continue;
+        }
+        match std::fs::File::open(dir.join(STAGING_LOCK_FILE)) {
+            Ok(lock) => match flock(&lock, FlockOperation::NonBlockingLockShared) {
+                // A dead owner's; dropping `lock` releases it.
+                Ok(()) => {}
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK => return ServerPresence::Running,
+                Err(_) => presence = ServerPresence::Unknown,
+            },
+            // Being removed: a dead owner's (see [`Staging`]).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => presence = ServerPresence::Unknown,
+        }
+    }
+    presence
+}
+
+#[cfg(not(unix))]
+fn staging_presence(_root: &Path, _own: Option<&Path>) -> ServerPresence {
+    ServerPresence::Unknown
+}
+
 /// This instance's staging directory, opening it on first use.
 fn staging_dir_sync<'a>(
     cell: &'a std::sync::OnceLock<Option<Staging>>,
@@ -239,7 +413,70 @@ fn list_root(base: &Path, prefix: &str) -> Option<PathBuf> {
     if dir.split('/').next() == Some(crate::validation::STAGING_DIR) {
         return None;
     }
+    // The signing key's directory and what is under it hold no listed key and are not read
+    //; a file named `.signing` is listed from the root.
+    if super::is_reserved_signing_key(&format!("{dir}/")) {
+        return None;
+    }
+    #[cfg(not(unix))]
+    let dir = encode_windows_key(dir);
     Some(base.join(dir))
+}
+
+/// Characters Windows forbids in a file name (plus `\`, a path separator to Windows while a
+/// key's separator is `/`) are percent-encoded in the on-disk path, so a key like Docker's
+/// `sha256:<hex>` or a raw file `why?.txt` works there. Only Windows encodes; other platforms
+/// store the key as written. Symmetric with [`decode_windows_key`].
+#[cfg(not(unix))]
+fn encode_windows_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            ':' => out.push_str("%3A"),
+            '?' => out.push_str("%3F"),
+            '*' => out.push_str("%2A"),
+            '"' => out.push_str("%22"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '|' => out.push_str("%7C"),
+            '\\' => out.push_str("%5C"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{:02X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The key [`encode_windows_key`] wrote, from the on-disk path.
+#[cfg(not(unix))]
+fn decode_windows_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &key[i + 1..i + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                let decoded = match byte {
+                    b':' | b'?' | b'*' | b'"' | b'<' | b'>' | b'|' | b'\\' => Some(byte as char),
+                    b if b < 0x20 => Some(b as char),
+                    _ => None,
+                };
+                if let Some(c) = decoded {
+                    out.push(c);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let c = key[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// Whether an I/O error on a key's path says there is no object there: the path does not
@@ -413,6 +650,302 @@ async fn sync_parent_dir(path: &Path) -> Result<()> {
     }
 }
 
+/// fsync a directory or file: its data, and for a directory the entries in it.
+fn sync_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(injected) = sync_faults::intercept(path) {
+        return injected;
+    }
+    // Windows：File::open 打开目录需要 FILE_FLAG_BACKUP_SEMANTICS，
+    // 且 FlushFileBuffers 对目录句柄不可靠，NTFS 的目录条目耐久性由
+    // 文件系统日志保证——目录直接跳过，避免 put 误报 Access Denied。
+    #[cfg(not(unix))]
+    if path.is_dir() {
+        return Ok(());
+    }
+    // Windows：FlushFileBuffers 要求句柄有写权限，只读句柄会报拒绝访问，
+    // 所以非 unix 用写句柄打开文件再 fsync。
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+}
+
+/// Test-only: fsyncs of the store seen and failed under a directory a test watches. A test
+/// watching its own temporary directory sees and fails only its own fsyncs, whatever runs beside
+/// it; a path outside every watched directory is fsync'd as always.
+#[cfg(test)]
+pub(crate) mod sync_faults {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// What a watch has seen and what it fails.
+    #[derive(Default)]
+    pub(crate) struct Seen {
+        /// Every path fsync'd under the watched directory, in order.
+        pub(crate) synced: Vec<PathBuf>,
+        /// Paths whose fsync fails.
+        pub(crate) failing: Vec<PathBuf>,
+    }
+
+    type Watches = Vec<(PathBuf, Arc<Mutex<Seen>>)>;
+
+    fn watches() -> &'static Mutex<Watches> {
+        static WATCHES: std::sync::OnceLock<Mutex<Watches>> = std::sync::OnceLock::new();
+        WATCHES.get_or_init(Mutex::default)
+    }
+
+    /// Watching `dir` (and fsyncs of `dir` itself) until the guard drops.
+    pub(crate) struct Watch {
+        dir: PathBuf,
+        pub(crate) seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Watch {
+        /// Fail every later fsync of `path`.
+        pub(crate) fn fail(&self, path: &Path) {
+            self.seen.lock().unwrap().failing.push(path.to_path_buf());
+        }
+        /// Let every fsync through again.
+        pub(crate) fn heal(&self) {
+            self.seen.lock().unwrap().failing.clear();
+        }
+        /// The paths fsync'd so far, and forget them.
+        pub(crate) fn take_synced(&self) -> Vec<PathBuf> {
+            std::mem::take(&mut self.seen.lock().unwrap().synced)
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            watches().lock().unwrap().retain(|(d, _)| d != &self.dir);
+        }
+    }
+
+    /// Watch the fsyncs of `dir` and of everything under it.
+    pub(crate) fn watch(dir: &Path) -> Watch {
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let mut all = watches().lock().unwrap();
+        all.push((dir.clone(), Arc::clone(&seen)));
+        drop(all);
+        Watch { dir, seen }
+    }
+
+    /// The injected answer for an fsync of `path`, if a watch covers it: an error where the watch
+    /// fails it, else `None` and the fsync is made as always.
+    pub(super) fn intercept(path: &Path) -> Option<std::io::Result<()>> {
+        let absolute = std::path::absolute(path).ok()?;
+        let watches = watches().lock().unwrap();
+        let (_, seen) = watches.iter().find(|(d, _)| absolute.starts_with(d))?;
+        let mut seen = seen.lock().unwrap();
+        seen.synced.push(absolute.clone());
+        if seen.failing.iter().any(|f| f == &absolute) {
+            return Some(Err(std::io::Error::other("fsync failed (injected)")));
+        }
+        None
+    }
+}
+
+/// The directory `path` names, `.` for an empty relative path (the parent of `data` is `.`).
+fn as_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Create `dir` and any missing directory above it so that their names survive a power loss: after
+/// the directories are made, the parent of every new one is fsync'd, up to the nearest directory
+/// that was there already — the first that was not made now, whose own entry is as durable as
+/// whatever made it. Fails closed: a parent that cannot be fsync'd is an error, and a caller that
+/// acknowledges what it writes under `dir` must not do so.
+fn create_dir_all_durable(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = dir;
+    loop {
+        match std::fs::symlink_metadata(as_dir(at)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(at.to_path_buf());
+                match at.parent() {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    // Outermost first: the entry of each new directory, in the directory above it.
+    for new in missing.iter().rev() {
+        sync(as_dir(new.parent().unwrap_or_else(|| Path::new(""))))?;
+    }
+    Ok(())
+}
+
+/// Create the store's directory `dir` so that its name, and the name of every directory made above
+/// it, survive a power loss, before anything is written under it ([`prepare_store_root`]).
+pub fn create_store_dir(dir: &Path) -> std::io::Result<()> {
+    prepare_store_root(dir, &mut |at| sync_path(at))
+}
+
+/// `e` with what was being done to `path`, for the operator: the path is the one to look at.
+fn at_path(e: std::io::Error, what: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
+}
+
+/// Create `dir` with any missing directory above it, so that the name of every directory made
+/// survives a power loss: the directory holding each one made is fsync'd, outermost first, and one
+/// that cannot be — whatever the reason, a directory NORA may not open included — is an error
+/// naming it, before anything is written under `dir`. Directories that were there already are not
+/// this call's to vouch for: an operator may keep the store under a directory NORA can search but
+/// not read (0711, 0730). They are fsync'd as far as they can be — an earlier call may have made
+/// them and failed — from `dir` up to the root of its filesystem; one that cannot be is logged and
+/// ends the walk, and the call goes on.
+fn prepare_store_root(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut made = Vec::new();
+    let mut at = dir;
+    loop {
+        match std::fs::symlink_metadata(as_dir(at)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                made.push(at.to_path_buf());
+                match at.parent() {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(at_path(e, "looking at", as_dir(at))),
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| at_path(e, "creating", dir))?;
+    for new in made.iter().rev() {
+        let holder = as_dir(new.parent().unwrap_or_else(|| Path::new("")));
+        sync(holder).map_err(|e| at_path(e, "fsync of the directory naming a new one,", holder))?;
+    }
+    // What was there already: the outermost directory made is named in a directory synced above.
+    let first_kept = match made.last() {
+        Some(outermost) => as_dir(outermost.parent().unwrap_or_else(|| Path::new(""))),
+        None => dir,
+    };
+    sync_kept_dirs(first_kept, made.is_empty(), sync);
+    Ok(())
+}
+
+/// fsync, as far as they can be, the directories from `from` (itself only when `with_self`) up to
+/// the root of its filesystem; a mount point's name belongs to the filesystem above, which mounts
+/// it whatever its state. One that cannot be is logged and ends the walk.
+#[cfg(unix)]
+fn sync_kept_dirs(
+    from: &Path,
+    with_self: bool,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    let attempt = |sync: &mut dyn FnMut(&Path) -> std::io::Result<()>, at: &Path| match sync(at) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(dir = %at.display(), error = %e, "a directory above the store was not fsync'd; it was there before NORA started");
+            false
+        }
+    };
+    let Ok(real) = std::fs::canonicalize(from) else {
+        return;
+    };
+    let Ok(device) = std::fs::metadata(&real).map(|m| m.dev()) else {
+        return;
+    };
+    if with_self && !attempt(sync, &real) {
+        return;
+    }
+    let mut at = real.as_path();
+    while let Some(parent) = at.parent() {
+        if std::fs::metadata(parent).map(|m| m.dev()).ok() != Some(device) {
+            break;
+        }
+        if !attempt(sync, parent) {
+            break;
+        }
+        at = parent;
+    }
+}
+
+/// fsync, as far as they can be, the directories from `from` (itself only when `with_self`) up to
+/// the root of its drive; Windows has no per-filesystem device id in `std`, so the drive root
+/// (`C:\`, whose `parent()` is `None`) is the boundary. One that cannot be is logged and ends the
+/// walk.
+#[cfg(not(unix))]
+fn sync_kept_dirs(
+    from: &Path,
+    with_self: bool,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) {
+    let attempt = |sync: &mut dyn FnMut(&Path) -> std::io::Result<()>, at: &Path| match sync(at) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(dir = %at.display(), error = %e, "a directory above the store was not fsync'd; it was there before NORA started");
+            false
+        }
+    };
+    let Ok(real) = std::fs::canonicalize(from) else {
+        return;
+    };
+    if with_self && !attempt(sync, &real) {
+        return;
+    }
+    let mut at = real.as_path();
+    while let Some(parent) = at.parent() {
+        if !attempt(sync, parent) {
+            break;
+        }
+        at = parent;
+    }
+}
+
+/// fsync `file` and every directory from its parent up to and including `root`: every entry on the
+/// way to it inside the store. `file` must lie under `root`.
+fn sync_up_to_root(
+    root: &Path,
+    file: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !file.starts_with(root) || file == root {
+        return Err(std::io::Error::other(format!(
+            "{} is not under the store root {}",
+            file.display(),
+            root.display()
+        )));
+    }
+    sync(file)?;
+    let mut dir = file.parent();
+    while let Some(at) = dir {
+        sync(as_dir(at))?;
+        if at == root {
+            break;
+        }
+        dir = at.parent();
+    }
+    Ok(())
+}
+
 /// Local filesystem storage backend (zero-config default). Hash pins live in an
 /// NDJSON sidecar next to the artifacts.
 pub struct LocalStorage {
@@ -567,7 +1100,15 @@ fn dir_size(path: &Path, is_root: bool) -> u64 {
 
 impl LocalStorage {
     pub fn new(path: &str) -> Self {
-        let base_path = PathBuf::from(path);
+        // One spelling of the store root for every check of it: without trailing separators,
+        // `store/` naming a dangling link would read as missing (stat and lstat both follow a
+        // trailing slash) where `store` reads as the link it is.
+        let trimmed = path.trim_end_matches('/');
+        let base_path = PathBuf::from(if trimmed.is_empty() && !path.is_empty() {
+            "/"
+        } else {
+            trimmed
+        });
         let pins = Arc::new(HashPinStore::new(base_path.join(PIN_FILE)));
         Self {
             base_path,
@@ -727,6 +1268,44 @@ impl LocalStorage {
         Ok(tmp)
     }
 
+    /// Make the directories on the way to `path` durably ([`create_dir_all_durable`]).
+    async fn make_parent_durable(&self, path: &Path) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let parent = parent.to_path_buf();
+        let made = tokio::task::spawn_blocking(move || {
+            create_dir_all_durable(&parent, &mut |dir| sync_path(dir))
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        match made {
+            Ok(()) => Ok(()),
+            Err(e) => Err(write_failure(&self.base_path, path, e).await),
+        }
+    }
+
+    /// What a conditional create that `linked` a file at `path` found: a name that was taken is
+    /// `Existing`, and a new one is pinned and made durable up to the store's root before `New`.
+    async fn finish_create(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        linked: std::io::Result<()>,
+    ) -> Result<Created> {
+        match linked {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(Created::Existing)
+            }
+            Err(e) => return Err(write_failure(&self.base_path, path, e).await),
+        }
+        self.record_pin(key, sha256).await?;
+        self.sync_key(key).await?;
+        Ok(Created::New)
+    }
+
     /// Copy `src` to a new temp file for `dest` at `place` and make it durable; the
     /// caller renames it into place.
     async fn copy_to_tmp(&self, src: &Path, dest: &Path, place: TmpPlace) -> Result<TmpFileGuard> {
@@ -759,36 +1338,24 @@ impl LocalStorage {
     }
 
     fn key_to_path(&self, key: &str) -> PathBuf {
-        // Windows 文件名禁止 ':'（NTFS 数据流分隔符），Docker digest "sha256:<hex>"
-        // 直接进 key 导致缓存写入失败（os error 123/87/5）。仅在 Windows 转义，
-        // 读写都经过此函数，天然一致；%3A 与 object.rs 中 @→%40 的编码风格一致。
+        // Windows 文件名禁止 ':'（NTFS 数据流分隔符）以及 ? * " < > | \（控制字符），
+        // 直接进 key 会导致缓存写入失败（os error 123/87/5）。仅在 Windows 转义，
+        // 读写都经过此函数，天然一致；与 object.rs 中 @→%40 的编码风格一致。
         #[cfg(not(unix))]
-        let key = key.replace(':', "%3A");
+        let key = encode_windows_key(key);
         self.base_path.join(key)
     }
 
-    /// Recursively list all files under a directory (sync helper)
-    fn list_files_sync(dir: &PathBuf, base: &PathBuf, prefix: &str, results: &mut Vec<String>) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(rel_path) = path.strip_prefix(base) {
-                        let key = rel_path.to_string_lossy().replace('\\', "/");
-                        #[cfg(not(unix))]
-                        let key = key.replace("%3A", ":");
-                        if key != PIN_FILE
-                            && !super::is_reserved_signing_key(&key)
-                            && (key.starts_with(prefix) || prefix.is_empty())
-                        {
-                            results.push(key);
-                        }
-                    }
-                } else if path.is_dir() && !is_staging_dir(&path, base) {
-                    Self::list_files_sync(&path, base, prefix, results);
-                }
-            }
-        }
+    /// Every key under `dir` that starts with `prefix`, or an error if any of it could not be
+    /// read ([`walk_listing`]): the full walk the listing tests compare a prefix's listing with.
+    #[cfg(test)]
+    fn list_files_sync(
+        dir: &Path,
+        base: &Path,
+        prefix: &str,
+        results: &mut Vec<String>,
+    ) -> std::result::Result<(), StorageError> {
+        walk_listing(dir, base, prefix, &mut |key, _| results.push(key))
     }
 
     /// Like [`Self::list_files_sync`] but also captures size/mtime from each
@@ -796,46 +1363,25 @@ impl LocalStorage {
     /// `stat()` per key (#738). Uses `std::fs::metadata` (symlink-following) to
     /// match the semantics of [`StorageBackend::stat`].
     fn list_files_with_meta_sync(
-        dir: &PathBuf,
-        base: &PathBuf,
+        base: &Path,
         prefix: &str,
         results: &mut Vec<(String, FileMeta)>,
-    ) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() {
-                    if let Ok(rel_path) = path.strip_prefix(base) {
-                        let key = rel_path.to_string_lossy().replace('\\', "/");
-                        #[cfg(not(unix))]
-                        let key = key.replace("%3A", ":");
-                        if key != PIN_FILE
-                            && !super::is_reserved_signing_key(&key)
-                            && (key.starts_with(prefix) || prefix.is_empty())
-                        {
-                            let modified = metadata
-                                .modified()
-                                .ok()
-                                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            results.push((
-                                key,
-                                FileMeta {
-                                    size: metadata.len(),
-                                    modified,
-                                },
-                            ));
-                        }
-                    }
-                } else if metadata.is_dir() && !is_staging_dir(&path, base) {
-                    Self::list_files_with_meta_sync(&path, base, prefix, results);
-                }
-            }
-        }
+    ) -> std::result::Result<(), StorageError> {
+        walk_store(base, prefix, &mut |key, metadata| {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            results.push((
+                key,
+                FileMeta {
+                    size: metadata.len(),
+                    modified,
+                },
+            ));
+        })
     }
 }
 
@@ -881,15 +1427,93 @@ impl StorageBackend for LocalStorage {
         self.record_pin(key, sha256).await
     }
 
-    async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
+    fn conditional_create(&self) -> ConditionalCreate {
+        ConditionalCreate::Known
+    }
+
+    /// A new name for a durable temp file, made with `link`, which never replaces a file at the
+    /// name: of two writers of one key exactly one links, the other finds the key taken. The
+    /// directories on the way are made durably first, the data and pin before the name, and the
+    /// whole path up to the store's root is fsync'd before `New` is returned.
+    async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<Created> {
         let path = self.key_to_path(key);
+        self.make_parent_durable(&path).await?;
+        let lock = self.commit_lock(key);
+        let _commit = lock.lock().await;
+        // CANCEL-SAFETY: the guard removes the temp name however the write ends; once the link
+        // is made the key holds the data under its own name, and the temp name goes with the guard.
+        let tmp = self.write_tmp(&path, data, TmpPlace::Staging).await?;
+        let linked = match fs::hard_link(tmp.path(), &path).await {
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                drop(tmp);
+                let beside = self.write_tmp(&path, data, TmpPlace::BesideKey).await?;
+                let linked = fs::hard_link(beside.path(), &path).await;
+                drop(beside);
+                linked
+            }
+            other => {
+                drop(tmp);
+                other
+            }
+        };
+        self.finish_create(key, &path, sha256, linked).await
+    }
 
-        let (mut file, _) = open_object(&path).await?;
+    /// The file at `src` under a new name, as [`put_if_absent`](Self::put_if_absent) does with
+    /// bytes: `src` itself is linked under the key when it is on the store's filesystem, a durable
+    /// copy of it beside the key when not, and no copy is held in memory. A file at the name is
+    /// never replaced: no byte of `src` reaches a key that is there.
+    async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        sha256: &str,
+    ) -> Result<Created> {
+        let path = self.key_to_path(key);
+        self.make_parent_durable(&path).await?;
+        let lock = self.commit_lock(key);
+        let _commit = lock.lock().await;
+        // CANCEL-SAFETY: a link is made whole or not at all; the copy beside the key goes with its
+        // guard however the write ends, and `src` stays the caller's to remove.
+        let linked = match fs::hard_link(src, &path).await {
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                let beside = self.copy_to_tmp(src, &path, TmpPlace::BesideKey).await?;
+                let linked = fs::hard_link(beside.path(), &path).await;
+                drop(beside);
+                linked
+            }
+            other => other,
+        };
+        self.finish_create(key, &path, sha256, linked).await
+    }
 
-        let mut buffer = Vec::new();
+    async fn sync_key(&self, key: &str) -> Result<()> {
+        let (root, path) = (self.base_path.clone(), self.key_to_path(key));
+        tokio::task::spawn_blocking(move || sync_up_to_root(&root, &path, &mut |p| sync_path(p)))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+            .map_err(|e| {
+                if is_missing(&e) {
+                    StorageError::NotFound
+                } else {
+                    StorageError::Io(e)
+                }
+            })
+    }
+
+    async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
+        // `open_version` returns the pin with the file (#1153). A pin looked up after the read
+        // can belong to the previous body, because a write renames the new body into place
+        // before it records the new pin.
+        let (mut file, meta, pin) = self.open_version(key).await?;
+
+        // Sized from the file at hand (a write replaces it by a rename, so its length holds):
+        // read to its end, the buffer is the file once, not grown by doubling to twice its
+        // size, and goes on as the body without a copy (#1305).
+        let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut buffer).await?;
 
-        Ok((Bytes::from(buffer), self.pins.get(key)))
+        Ok((Bytes::from(buffer), pin))
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
@@ -940,10 +1564,7 @@ impl StorageBackend for LocalStorage {
         // Use blocking task for filesystem traversal
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            if let Some(root) = list_root(&base, &prefix).filter(|r| r.exists()) {
-                readable_listing_root(&root)?;
-                Self::list_files_sync(&root, &base, &prefix, &mut results);
-            }
+            walk_store(&base, &prefix, &mut |key, _| results.push(key))?;
             results.sort();
             Ok(results)
         })
@@ -957,10 +1578,7 @@ impl StorageBackend for LocalStorage {
 
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            if let Some(root) = list_root(&base, &prefix).filter(|r| r.exists()) {
-                readable_listing_root(&root)?;
-                Self::list_files_with_meta_sync(&root, &base, &prefix, &mut results);
-            }
+            Self::list_files_with_meta_sync(&base, &prefix, &mut results)?;
             results.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(results)
         })
@@ -1028,6 +1646,18 @@ impl StorageBackend for LocalStorage {
             .store(crate::cache_ttl::now_unix(), Ordering::Relaxed);
     }
 
+    async fn require_present(&self) -> Result<()> {
+        let absent = |kind| StorageError::StoreAbsent {
+            path: self.base_path.display().to_string(),
+            kind,
+        };
+        match tokio::fs::metadata(&self.base_path).await {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(absent(std::io::ErrorKind::NotADirectory)),
+            Err(e) => Err(absent(e.kind())),
+        }
+    }
+
     async fn refresh_total_size(&self) {
         // The whole tree, as long as it takes; health requests read the count.
         let base = self.base_path.clone();
@@ -1046,6 +1676,20 @@ impl StorageBackend for LocalStorage {
         {
             tracing::warn!(error = %e, "Opening the staging directory failed");
         }
+    }
+
+    async fn server_presence(&self) -> ServerPresence {
+        let cell = Arc::clone(&self.staging);
+        let root = self.base_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let own = cell
+                .get()
+                .and_then(Option::as_ref)
+                .map(|staging| staging.dir.as_path());
+            staging_presence(&root, own)
+        })
+        .await
+        .unwrap_or(ServerPresence::Unknown)
     }
 
     async fn put_from_path(&self, key: &str, src: &Path, sha256: Option<&str>) -> Result<()> {
@@ -1197,6 +1841,212 @@ impl StorageBackend for LocalStorage {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    /// The store root on a fresh path (#1210): every directory made is created, and the directory
+    /// above each new one is fsync'd, outermost first, up to the first that was there already. A
+    /// root that is there already syncs nothing.
+    #[test]
+    fn a_fresh_store_root_is_durable_up_to_the_first_directory_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/b/store");
+        let mut synced = Vec::new();
+        super::create_dir_all_durable(&root, &mut |p| {
+            synced.push(p.to_path_buf());
+            super::sync_path(p)
+        })
+        .unwrap();
+        assert!(root.is_dir());
+        assert_eq!(
+            synced,
+            [
+                dir.path().to_path_buf(),
+                dir.path().join("a"),
+                dir.path().join("a/b")
+            ]
+        );
+        let mut again = Vec::new();
+        super::create_dir_all_durable(&root, &mut |p| {
+            again.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(again.is_empty(), "{again:?}");
+        super::create_store_dir(&dir.path().join("c/store")).unwrap();
+        assert!(dir.path().join("c/store").is_dir());
+    }
+
+    /// The store root on every call (#1210): a directory made now whose holder cannot be fsync'd —
+    /// for any reason, NORA not being let open it included — fails the call, naming the holder.
+    /// Directories that were there already, made by an earlier call that failed included, are
+    /// fsync'd up the filesystem as far as they can be, and one that cannot be does not fail it.
+    #[test]
+    fn a_store_root_is_synced_up_its_filesystem_on_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let root = top.join("a/b/store");
+        let prepare = |fail: Option<(&std::path::Path, std::io::ErrorKind)>| {
+            let mut synced = Vec::new();
+            let result = super::prepare_store_root(&root, &mut |p| {
+                synced.push(p.to_path_buf());
+                match fail {
+                    Some((at, kind)) if p == at => Err(std::io::Error::from(kind)),
+                    _ => Ok(()),
+                }
+            });
+            (result, synced)
+        };
+        let (failed, _) = prepare(Some((&top.join("a"), std::io::ErrorKind::Other)));
+        assert!(failed.is_err());
+        assert!(root.is_dir());
+        for _ in 0..2 {
+            let (again, synced) = prepare(None);
+            again.unwrap();
+            for dir in [root.clone(), top.join("a/b"), top.join("a"), top.clone()] {
+                assert!(
+                    synced.contains(&dir),
+                    "{} not fsync'd: {synced:?}",
+                    dir.display()
+                );
+            }
+        }
+        let (stopped, synced) =
+            prepare(Some((&top.join("a"), std::io::ErrorKind::PermissionDenied)));
+        stopped.unwrap();
+        assert!(synced.contains(&top.join("a")), "{synced:?}");
+        assert!(
+            !synced.contains(&top),
+            "went on above a directory it may not open: {synced:?}"
+        );
+        let (kept_fails, _) = prepare(Some((&top.join("a/b"), std::io::ErrorKind::Other)));
+        kept_fails.unwrap();
+
+        // A directory made now under one NORA may not open: an error naming that one.
+        let fresh = top.join("a/b/other");
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let _ = std::fs::remove_dir(&fresh);
+            let err = super::prepare_store_root(&fresh, &mut |p| {
+                if p == top.join("a/b") {
+                    Err(std::io::Error::from(kind))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(top.join("a/b").to_str().unwrap()),
+                "{kind:?}: {err}"
+            );
+        }
+    }
+
+    /// A store root whose entry cannot be made durable is an error: the directory above it — above
+    /// the root — fails its fsync, and the root is not taken for one.
+    #[test]
+    fn a_store_root_whose_entry_cannot_be_synced_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/store");
+        for failing in [dir.path().to_path_buf(), dir.path().join("a")] {
+            let _ = std::fs::remove_dir_all(dir.path().join("a"));
+            let err = super::create_dir_all_durable(&root, &mut |p| {
+                if p == failing {
+                    Err(std::io::Error::other("fsync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "fsync failed", "{}", failing.display());
+        }
+    }
+
+    /// A key is made durable with every directory on its way, up to and including the store root;
+    /// any of them failing its fsync fails it, and a path outside the root is refused.
+    #[test]
+    fn a_key_is_synced_with_every_directory_up_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("s");
+        std::fs::create_dir_all(root.join("nuget/x")).unwrap();
+        std::fs::write(root.join("nuget/x/f"), b"1").unwrap();
+        let file = root.join("nuget/x/f");
+        let mut synced = Vec::new();
+        super::sync_up_to_root(&root, &file, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            [
+                file.clone(),
+                root.join("nuget/x"),
+                root.join("nuget"),
+                root.clone()
+            ]
+        );
+        for failing in &synced {
+            let failed = super::sync_up_to_root(&root, &file, &mut |p| {
+                if p == failing {
+                    Err(std::io::Error::other("fsync failed"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(failed.is_err(), "{}", failing.display());
+        }
+        assert!(super::sync_up_to_root(&root, &dir.path().join("f"), &mut |_| Ok(())).is_err());
+        assert!(super::sync_up_to_root(&root, &root, &mut |_| Ok(())).is_err());
+    }
+
+    /// Writers at once creating one key (#1210): exactly one of them does, the key holds its
+    /// bytes, and the others are told the key is there.
+    #[tokio::test]
+    async fn writers_at_once_creating_one_key_one_of_them_does() {
+        use crate::storage::{Created, StorageBackend};
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = super::LocalStorage::new(dir.path().join("s").to_str().unwrap());
+        for round in 0..8 {
+            let key = format!("nuget/hosted/x/{round}/version.json");
+            let bodies: Vec<Vec<u8>> = (0..8).map(|n| format!("writer {n}").into_bytes()).collect();
+            let shas: Vec<String> = bodies
+                .iter()
+                .map(|b| hex::encode(sha2::Sha256::digest(b)))
+                .collect();
+            let outcomes = futures::future::join_all(
+                bodies
+                    .iter()
+                    .zip(&shas)
+                    .map(|(b, sha)| storage.put_if_absent(&key, b, sha)),
+            )
+            .await;
+            let created: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o, Ok(Created::New)))
+                .map(|(n, _)| n)
+                .collect();
+            assert_eq!(created.len(), 1, "{outcomes:?}");
+            assert!(outcomes
+                .iter()
+                .all(|o| matches!(o, Ok(Created::New) | Ok(Created::Existing))));
+            assert_eq!(
+                &storage.get(&key).await.unwrap().0[..],
+                &bodies[created[0]][..]
+            );
+            let again = storage
+                .put_if_absent(&key, b"later", &shas[0])
+                .await
+                .unwrap();
+            assert_eq!(again, Created::Existing);
+            assert_eq!(
+                &storage.get(&key).await.unwrap().0[..],
+                &bodies[created[0]][..]
+            );
+        }
+    }
+
     #[test]
     fn a_listing_starts_at_the_directory_its_prefix_names() {
         let base = std::path::Path::new("/s");
@@ -1245,12 +2095,7 @@ mod tests {
         std::fs::write(dir.path().join(super::PIN_FILE), b"{}").unwrap();
         let full = |prefix: &str| {
             let mut out = Vec::new();
-            LocalStorage::list_files_sync(
-                &dir.path().to_path_buf(),
-                &dir.path().to_path_buf(),
-                prefix,
-                &mut out,
-            );
+            LocalStorage::list_files_sync(dir.path(), dir.path(), prefix, &mut out).unwrap();
             out.sort();
             out
         };
@@ -1477,8 +2322,10 @@ mod tests {
         );
     }
 
-    /// A listing whose own directory cannot be read is an error, not "nothing here"; a directory
-    /// deeper down that cannot be read is still skipped. (Root reads anything: then it is moot.)
+    /// A listing whose own directory cannot be read is an error, not "nothing here"; so is a
+    /// listing with a directory deeper down that cannot be read: a partial answer reads as a
+    /// complete one, and GC and backup act on it. Root reads anything, so the test refuses
+    /// to run as root rather than pass without checking.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_listing_directory_is_an_error() {
@@ -1497,17 +2344,87 @@ mod tests {
         let own = storage.list("npm/pkg/versions/").await;
         let meta = storage.list_with_meta("npm/pkg/versions/").await;
         let wider = storage.list("npm/pkg/").await;
+        let wider_meta = storage.list_with_meta("npm/pkg/").await;
         std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if unreadable {
-            assert!(own.is_err(), "{own:?}");
-            assert!(meta.is_err());
-            assert_eq!(
-                wider.unwrap(),
-                vec!["npm/pkg/tarballs/pkg-1.0.0.tgz".to_string()]
-            );
-        }
+        assert!(
+            unreadable,
+            "precondition: a directory at mode 000 is still readable — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider_meta,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
         assert!(storage
             .list("npm/absent/versions/")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A listing under a directory that cannot be passed through is an error too: whether the
+    /// listed directory is there cannot be told, and "nothing here" would be a guess a caller
+    /// acts on (a hosted name taken for an upstream's). What is not there is still nothing,
+    /// a path through a stored file included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_under_an_ancestor_that_cannot_be_entered_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(
+            &storage,
+            "composer/hosted/acme/lib/versions/1.0.0.0.json",
+            b"{}",
+        )
+        .await
+        .unwrap();
+        put(&storage, "raw/file.txt", b"x").await.unwrap();
+        let vendor = dir.path().join("composer/hosted/acme");
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = std::fs::metadata(vendor.join("lib")).is_err();
+        let own = storage.list("composer/hosted/acme/lib/versions/").await;
+        let meta = storage
+            .list_with_meta("composer/hosted/acme/lib/versions/")
+            .await;
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            blocked,
+            "precondition: a directory at mode 000 can be passed through — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "composer/hosted/acme/lib/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "composer/hosted/acme/lib/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(storage
+            .list("composer/hosted/none/versions/")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage.list("raw/file.txt/x/").await.unwrap().is_empty());
+        assert!(storage
+            .list_with_meta("raw/file.txt/x/")
             .await
             .unwrap()
             .is_empty());
@@ -1919,6 +2836,162 @@ mod tests {
         assert!(
             young.exists(),
             "a directory still being created was removed"
+        );
+    }
+
+    /// #988: another instance on the store reads as running from start to exit, without a
+    /// write; an instance never counts itself; a dead one's staging, left behind with its
+    /// lock file, reads as not running, and the probe removes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_instance_reads_as_running_and_a_dead_one_does_not() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let server = LocalStorage::new(root);
+        rt.block_on(server.prepare());
+        let server_dir = server.staging_dir().unwrap().to_path_buf();
+        let command = LocalStorage::new(root);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Running
+        );
+        assert_eq!(
+            rt.block_on(server.server_presence()),
+            ServerPresence::NotRunning,
+            "an instance counted its own staging lock"
+        );
+
+        drop(server);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::NotRunning
+        );
+        assert!(
+            server_dir.join(STAGING_LOCK_FILE).exists(),
+            "the dead instance's staging is gone: the probe removed it, or the test proves nothing"
+        );
+    }
+
+    /// A store no server ever started on has no staging: not running.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_without_staging_reads_as_not_running() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::NotRunning
+        );
+    }
+
+    /// A staging path the probe cannot read whole says nothing either way: a `.nora-staging`
+    /// that is a file, and one whose entries cannot be examined, read as unknown, never as
+    /// not running (#988).
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_the_probe_cannot_read_reads_as_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(crate::validation::STAGING_DIR), b"").unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::Unknown,
+            "a staging path that is a file"
+        );
+
+        // Readable but not searchable: the entries are listed, their metadata is not.
+        let dir = TempDir::new().unwrap();
+        let server = LocalStorage::new(dir.path().to_str().unwrap());
+        rt.block_on(server.prepare());
+        let staging = dir.path().join(crate::validation::STAGING_DIR);
+        let own = server.staging_dir().unwrap().to_path_buf();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if std::fs::symlink_metadata(&own).is_ok() {
+            // Root searches it anyway: the case cannot be built here.
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let command = LocalStorage::new(dir.path().to_str().unwrap());
+        let presence = rt.block_on(command.server_presence());
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            presence,
+            ServerPresence::Unknown,
+            "a staging without search permission"
+        );
+    }
+
+    /// A `.new-*` directory is not probed: its lock file exists unlocked for an instant
+    /// before its server locks it, and a probe holding it then would cost that server its
+    /// staging. Its lock held here stands for that server.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_created_staging_directory_is_not_probed() {
+        let dir = TempDir::new().unwrap();
+        let new = dir
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join(format!("{STAGING_NEW_PREFIX}0123456789abcdef"));
+        std::fs::create_dir_all(&new).unwrap();
+        let lock = std::fs::File::create(new.join(STAGING_LOCK_FILE)).unwrap();
+        assert!(try_lock_exclusive(&lock).unwrap());
+
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::NotRunning
+        );
+    }
+
+    /// A lock file that cannot be opened (here a symlink loop) says nothing either way:
+    /// unknown, unless another instance's lock is held.
+    #[cfg(unix)]
+    #[test]
+    fn an_untestable_lock_reads_as_unknown_unless_another_is_held() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let odd = dir
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join("0123456789abcdef");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::os::unix::fs::symlink(STAGING_LOCK_FILE, odd.join(STAGING_LOCK_FILE)).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let command = LocalStorage::new(root);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Unknown
+        );
+
+        // A lock path that runs through a file (`ENOTDIR`) cannot be tested either; only a
+        // lock that is gone (`ENOENT`, a dead owner's directory being removed) is skipped.
+        let other = TempDir::new().unwrap();
+        let odd = other
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join("fedcba9876543210");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("plain"), b"").unwrap();
+        std::os::unix::fs::symlink("plain/child", odd.join(STAGING_LOCK_FILE)).unwrap();
+        assert_eq!(
+            rt.block_on(LocalStorage::new(other.path().to_str().unwrap()).server_presence()),
+            ServerPresence::Unknown,
+            "a lock path through a file"
+        );
+
+        let server = LocalStorage::new(root);
+        rt.block_on(server.prepare());
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Running
         );
     }
 
@@ -2821,7 +3894,8 @@ mod tests {
     }
 
     /// #1153: a read of a key whose write is under way waits for it, so bytes and pin come
-    /// from one version; the write renames the body before it records the pin.
+    /// from one version; the write renames the body before it records the pin. If `get`
+    /// paired the new body with the old pin, verification would reject an unchanged body.
     #[tokio::test]
     async fn a_read_during_a_write_returns_one_version() {
         use sha2::Digest;
@@ -2830,17 +3904,20 @@ mod tests {
         let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
         let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
         storage.put("raw/k", b"one", &sha(b"one")).await.unwrap();
-        for range in [false, true] {
+        for (read, next) in [("reader", b"new"), ("range", b"two"), ("get", b"six")] {
             // A write of the key holds its commit lock from the rename to the pin.
             let lock = storage.commit_lock("raw/k");
             let commit = lock.lock().await;
             let reader = {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let (_, pin, mut r) = if range {
-                        storage.get_range("raw/k", 0, 2).await.unwrap()
-                    } else {
-                        storage.get_reader("raw/k").await.unwrap()
+                    let (_, pin, mut r) = match read {
+                        "range" => storage.get_range("raw/k", 0, 2).await.unwrap(),
+                        "reader" => storage.get_reader("raw/k").await.unwrap(),
+                        _ => {
+                            let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                            return (bytes.to_vec(), pin);
+                        }
                     };
                     let mut bytes = Vec::new();
                     r.read_to_end(&mut bytes).await.unwrap();
@@ -2850,16 +3927,104 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(
                 !reader.is_finished(),
-                "range={range}: the read waits for the write"
+                "{read}: the read waits for the write"
             );
-            let next: &[u8] = if range { b"two" } else { b"new" };
             std::fs::write(dir.path().join("raw/k"), next).unwrap();
             storage.record_pin("raw/k", &sha(next)).await.unwrap();
             drop(commit);
             let (bytes, pin) = reader.await.unwrap();
-            assert_eq!(bytes, next, "range={range}");
-            assert_eq!(pin, Some(sha(next)), "range={range}");
+            assert_eq!(bytes, next, "{read}");
+            assert_eq!(pin, Some(sha(next)), "{read}");
         }
+    }
+
+    /// While a writer swaps a large key between two versions, every `get` returns the pin of
+    /// the bytes it read (#1153 under load). A read takes long enough that writes finish
+    /// during it, so a pin looked up before or after the read would belong to another version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_during_repeated_writes_return_the_pin_of_their_bytes() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        // Two versions of 32 MiB, kept outside the store and linked in for each write, so a
+        // write costs a rename and a pin, not 32 MiB of copying.
+        let versions: Vec<(std::path::PathBuf, String)> = [b'a', b'b']
+            .into_iter()
+            .map(|fill| {
+                let body = vec![fill; 32 * 1024 * 1024];
+                let path = dir.path().join(format!("version-{}", fill as char));
+                std::fs::write(&path, &body).unwrap();
+                (path, sha(&body))
+            })
+            .collect();
+        let (first, first_sha) = &versions[0];
+        let src = dir.path().join("src");
+        std::fs::hard_link(first, &src).unwrap();
+        storage
+            .put_from_path("raw/k", &src, Some(first_sha))
+            .await
+            .unwrap();
+
+        // Each reader stops after 10 reads, and the writer stops when every reader has. A count,
+        // not a duration: a 32 MiB read on a shared CI runner can take longer than 300 ms.
+        const READERS: usize = 4;
+        let readers_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let (storage, src, readers_done) = (storage.clone(), src.clone(), readers_done.clone());
+            tokio::spawn(async move {
+                let mut writes = 0usize;
+                // Starts with the second version: a rename onto a link to the same file
+                // changes nothing and leaves the source behind.
+                for (path, sha256) in versions.iter().cycle().skip(1) {
+                    if readers_done.load(std::sync::atomic::Ordering::Acquire) == READERS {
+                        break;
+                    }
+                    std::fs::hard_link(path, &src).unwrap();
+                    storage
+                        .put_from_path("raw/k", &src, Some(sha256))
+                        .await
+                        .unwrap();
+                    writes += 1;
+                }
+                writes
+            })
+        };
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let (storage, readers_done) = (storage.clone(), readers_done.clone());
+                tokio::spawn(async move {
+                    let mut wrong = 0usize;
+                    for _ in 0..10 {
+                        let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                        if pin.as_deref() != Some(sha(&bytes).as_str()) {
+                            wrong += 1;
+                        }
+                    }
+                    readers_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    (10, wrong)
+                })
+            })
+            .collect();
+
+        // A hang fails the test instead of stalling the suite.
+        let (writes, reads, wrong) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let (mut reads, mut wrong) = (0, 0);
+                for reader in readers {
+                    let (r, w) = reader.await.unwrap();
+                    reads += r;
+                    wrong += w;
+                }
+                (writer.await.unwrap(), reads, wrong)
+            })
+            .await
+            .expect("readers and writer finish within 60 s");
+        assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
+        assert_eq!(
+            wrong, 0,
+            "{wrong} of {reads} reads returned another version's pin"
+        );
     }
 
     /// Only the staging directory itself, at the root and spelled exactly, is left out; a key
@@ -2888,12 +4053,7 @@ mod tests {
         }
         for (prefix, key) in rows {
             let mut full = Vec::new();
-            LocalStorage::list_files_sync(
-                &dir.path().to_path_buf(),
-                &dir.path().to_path_buf(),
-                prefix,
-                &mut full,
-            );
+            LocalStorage::list_files_sync(dir.path(), dir.path(), prefix, &mut full).unwrap();
             assert_eq!(full, vec![key.to_string()], "oracle {prefix:?}");
             assert_eq!(storage.list(prefix).await.unwrap(), full, "list {prefix:?}");
             let meta: Vec<String> = storage
@@ -2905,5 +4065,331 @@ mod tests {
                 .collect();
             assert_eq!(meta, full, "list_with_meta {prefix:?}");
         }
+    }
+
+    /// The walk itself is what must succeed, from its own directory down: a listing directory
+    /// that can be read but whose entries cannot be examined (mode r--) is an error, though a
+    /// look at the directory alone would pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_directory_whose_entries_cannot_be_examined_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "npm/pkg/versions/1.0.0.json", b"{}")
+            .await
+            .unwrap();
+        let versions = dir.path().join("npm/pkg/versions");
+        std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let entry_blocked = std::fs::metadata(versions.join("1.0.0.json")).is_err();
+        let own = storage.list("npm/pkg/versions/").await;
+        let meta = storage.list_with_meta("npm/pkg/versions/").await;
+        let wider = storage.list("npm/").await;
+        std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            entry_blocked,
+            "precondition: entries of a directory at mode r-- can be examined — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    /// An entry that cannot be resolved (a symlink loop) below the listing directory is an
+    /// error, not a missing key; it needs no permissions, so it holds as root too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_resolved_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "docker/app/blobs/sha256:a", b"a")
+            .await
+            .unwrap();
+        let loop_dir = dir.path().join("docker/app/manifests");
+        std::os::unix::fs::symlink(&loop_dir, &loop_dir).unwrap();
+        assert!(
+            std::fs::metadata(&loop_dir).is_err(),
+            "precondition: a loop"
+        );
+        assert_incomplete(&storage.list("docker/").await, "docker/app/manifests", None);
+        assert_incomplete(
+            &storage.list_with_meta("docker/").await,
+            "docker/app/manifests",
+            None,
+        );
+        // A dangling link is not a key and fails nothing: what it named is not there.
+        std::fs::remove_file(&loop_dir).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &loop_dir).unwrap();
+        assert_eq!(
+            storage.list("docker/").await.unwrap(),
+            vec!["docker/app/blobs/sha256:a".to_string()]
+        );
+    }
+
+    /// `lost+found` is a directory like any other: read when it can be, an error when it cannot.
+    /// Nothing is left out of a listing by its name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_found_is_listed_when_readable_and_fails_a_listing_when_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "raw/a.txt", b"a").await.unwrap();
+        put(&storage, "lost+found/x", b"x").await.unwrap();
+        assert_eq!(
+            storage.list("").await.unwrap(),
+            vec!["lost+found/x".to_string(), "raw/a.txt".to_string()]
+        );
+        let lost = dir.path().join("lost+found");
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&lost).is_err();
+        let all = storage.list("").await;
+        let all_meta = storage.list_with_meta("").await;
+        let raw = storage.list("raw/").await;
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_incomplete(
+            &all,
+            "lost+found",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &all_meta,
+            "lost+found",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        // A listing that never enters it is not affected.
+        assert_eq!(raw.unwrap(), vec!["raw/a.txt".to_string()]);
+    }
+
+    /// The signing key's directory is not entered: a listing of the whole store neither reads
+    /// the secret's directory nor fails on it, and never shows the key.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_does_not_enter_the_signing_key_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "raw/a.txt", b"a").await.unwrap();
+        let signing = dir.path().join(".signing");
+        std::fs::create_dir(&signing).unwrap();
+        std::fs::write(signing.join("key"), b"secret").unwrap();
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let all = storage.list("").await;
+        let all_meta = storage.list_with_meta("").await;
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(all.unwrap(), vec!["raw/a.txt".to_string()]);
+        let keys: Vec<String> = all_meta.unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["raw/a.txt".to_string()]);
+    }
+
+    /// A listing that failed for what it could not read: `ListIncomplete` naming `dir` (relative
+    /// to the store root) and, when given, the kind of error — not any error.
+    #[track_caller]
+    fn assert_incomplete<T: std::fmt::Debug>(
+        listed: &Result<T>,
+        dir: &str,
+        kind: Option<std::io::ErrorKind>,
+    ) {
+        match listed {
+            Err(StorageError::ListIncomplete {
+                dir: d, kind: k, ..
+            }) if d == dir && kind.is_none_or(|kind| *k == kind) => {}
+            other => panic!("expected ListIncomplete at {dir} ({kind:?}), got {other:?}"),
+        }
+    }
+
+    /// A store path that is a file is not an empty store: every listing fails, naming the store
+    /// itself. A directory missing under the store is still nothing to list.
+    #[tokio::test]
+    async fn a_store_path_that_is_a_file_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let storage = LocalStorage::new(file.to_str().unwrap());
+        let not_dir = Some(std::io::ErrorKind::NotADirectory);
+        assert_incomplete(&storage.list("").await, ".", not_dir);
+        assert_incomplete(&storage.list_with_meta("").await, ".", not_dir);
+        assert_incomplete(&storage.list("docker/").await, ".", not_dir);
+        // Not there at all: not an empty store either.
+        let missing = LocalStorage::new(dir.path().join("not-yet").to_str().unwrap());
+        assert_incomplete(
+            &missing.list("").await,
+            ".",
+            Some(std::io::ErrorKind::NotFound),
+        );
+        let ok = LocalStorage::new(dir.path().join("ok").to_str().unwrap());
+        put(&ok, "raw/f.txt", b"x").await.unwrap();
+        assert!(ok.list("npm/absent/").await.unwrap().is_empty());
+        assert!(ok.list("raw/f.txt/x/").await.unwrap().is_empty());
+    }
+
+    /// Only the directory `.signing/` is the signing key's: a file named `.signing` is a key like
+    /// any other and is listed.
+    #[tokio::test]
+    async fn a_file_named_like_the_signing_directory_is_listed() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, ".signing", b"an artifact").await.unwrap();
+        assert_eq!(
+            storage.list("").await.unwrap(),
+            vec![".signing".to_string()]
+        );
+        let keys: Vec<String> = storage
+            .list_with_meta("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, vec![".signing".to_string()]);
+    }
+
+    /// A store directory that is a dangling link is not an empty store: listings fail, naming
+    /// the store itself. One not there at all fails the same way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_is_a_dangling_link_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap();
+        let storage = LocalStorage::new(store.to_str().unwrap());
+        let nf = Some(std::io::ErrorKind::NotFound);
+        assert_incomplete(&storage.list("").await, ".", nf);
+        assert_incomplete(&storage.list_with_meta("").await, ".", nf);
+        assert_incomplete(&storage.list("docker/").await, ".", nf);
+        assert!(storage.require_present().await.is_err());
+        let fresh = LocalStorage::new(dir.path().join("not-yet").to_str().unwrap());
+        assert_incomplete(
+            &fresh.list("").await,
+            ".",
+            Some(std::io::ErrorKind::NotFound),
+        );
+        assert!(matches!(
+            fresh.require_present().await,
+            Err(StorageError::StoreAbsent {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+    }
+
+    /// A store root that is not there fails every listing however its path is spelled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_store_link_spelled_with_a_trailing_slash_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap();
+        let spelled = format!("{}/", store.display());
+        let storage = LocalStorage::new(&spelled);
+        let nf = Some(std::io::ErrorKind::NotFound);
+        assert_incomplete(&storage.list("").await, ".", nf);
+        assert_incomplete(&storage.list_with_meta("").await, ".", nf);
+        assert!(storage.require_present().await.is_err());
+    }
+
+    /// A listing of the signing key's directory, or of anything under it, reads nothing there:
+    /// an unreadable `.signing/` lists as empty. A file named `.signing` is listed from the root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_under_the_signing_directory_reads_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let signing = dir.path().join(".signing");
+        std::fs::create_dir_all(signing.join("sub")).unwrap();
+        std::fs::write(signing.join("key"), b"secret").unwrap();
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&signing).is_err();
+        let own = storage.list(".signing/").await;
+        let own_meta = storage.list_with_meta(".signing/").await;
+        let nested = storage.list(".signing/sub/").await;
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_eq!(own.unwrap(), Vec::<String>::new());
+        assert!(own_meta.unwrap().is_empty());
+        assert_eq!(nested.unwrap(), Vec::<String>::new());
+    }
+
+    /// Every spelling of a store root that is not a usable directory — missing, a dangling link,
+    /// a file — fails both listings, naming the store itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_root_that_is_not_there_fails_every_listing_however_spelled() {
+        for what in ["missing", "dangling link", "file"] {
+            for spelling in ["store", "store/", "store/.", "store/./"] {
+                let dir = TempDir::new().unwrap();
+                let store = dir.path().join("store");
+                match what {
+                    "missing" => {}
+                    "dangling link" => {
+                        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap()
+                    }
+                    _ => std::fs::write(&store, b"not a directory").unwrap(),
+                }
+                let path = dir.path().join(spelling);
+                let storage = LocalStorage::new(path.to_str().unwrap());
+                let case = format!("{what} spelled {spelling}");
+                for listed in [
+                    storage.list("").await.map(|_| ()),
+                    storage.list("docker/").await.map(|_| ()),
+                    storage.list_with_meta("").await.map(|_| ()),
+                ] {
+                    match listed {
+                        Err(StorageError::ListIncomplete { ref dir, .. }) if dir == "." => {}
+                        other => panic!("{case}: {other:?}"),
+                    }
+                }
+                assert!(storage.require_present().await.is_err(), "{case}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_gone_after_its_check {
+    //! The store directory is checked before a listing walks it, and may go between the check and
+    //! the walk (a link replaced by its operator). A walk that then finds no store where it starts,
+    //! or no store above the directory it starts in, fails as incomplete; a missing directory
+    //! under a store that is there is still nothing to list.
+    use super::*;
+
+    fn walk(start: &Path, base: &Path) -> std::result::Result<Vec<String>, StorageError> {
+        let mut keys = Vec::new();
+        walk_listing(start, base, "go/", &mut |key, _| keys.push(key)).map(|()| keys)
+    }
+
+    #[test]
+    fn a_store_gone_under_the_walk_is_an_incomplete_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("store");
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        for base in [&gone, &file] {
+            for start in [base.clone(), base.join("go")] {
+                let got = walk(&start, base);
+                assert!(
+                    matches!(got, Err(StorageError::ListIncomplete { .. })),
+                    "store {base:?}, walk from {start:?}: {got:?}"
+                );
+            }
+        }
+        // Control: under a store that is there, a missing directory is nothing to list.
+        std::fs::create_dir(&gone).unwrap();
+        assert_eq!(walk(&gone.join("go"), &gone).unwrap(), Vec::<String>::new());
+        assert_eq!(walk(&gone, &gone).unwrap(), Vec::<String>::new());
     }
 }

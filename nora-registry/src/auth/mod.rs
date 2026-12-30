@@ -8,6 +8,7 @@
 //! - Bearer token auth (opaque tokens with Argon2 verification)
 //! - Brute-force protection with exponential backoff
 
+pub(crate) mod docker_token;
 mod htpasswd;
 mod namespace;
 pub mod oidc;
@@ -198,7 +199,12 @@ impl AuthFailureTracker {
 fn is_public_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/health" | "/ready" | "/api/tokens" | "/api/tokens/list" | "/api/tokens/revoke"
+        "/" | "/health"
+            | "/ready"
+            | "/api/tokens"
+            | "/api/tokens/list"
+            | "/api/tokens/revoke"
+            | docker_token::TOKEN_PATH
     )
 }
 
@@ -333,8 +339,16 @@ async fn anonymous_read_passthrough(mut request: Request<Body>, next: Next) -> R
     request
         .extensions_mut()
         .insert(AuthenticatedRole(crate::tokens::Role::Read));
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(AnonymousRead);
+    response
 }
+
+/// Marks a response the auth middleware served to a reader without credentials (anonymous read,
+/// anonymous Docker pull, anonymous browse of an open path): the only responses of an
+/// authenticated deployment a shared cache may keep (`shared_cache::shared_cache_policy`).
+#[derive(Clone, Copy, Debug)]
+pub struct AnonymousRead;
 
 /// Auth middleware - supports Basic auth, Bearer tokens, and OIDC JWT
 pub async fn auth_middleware(
@@ -409,7 +423,9 @@ pub async fn auth_middleware(
             request
                 .extensions_mut()
                 .insert(AuthenticatedUser("anonymous".to_string()));
-            return next.run(request).await;
+            let mut response = next.run(request).await;
+            response.extensions_mut().insert(AnonymousRead);
+            return response;
         }
         // A gated web-surface request without credentials gets a Basic
         // challenge so browsers prompt instead of rendering a bare 401. Settings is
@@ -469,6 +485,13 @@ pub async fn auth_middleware(
         && (path == "/npm/-/npm/v1/security/advisories/bulk"
             || path == "/npm/-/npm/v1/security/audits/quick");
 
+    // `composer audit` posts its query (`packages[]=…`) the same way, and is read-eligible
+    // for the same reasons: registry/composer.rs mutates nothing, caps the body, never
+    // forwards hosted or internal package names, and never forwards the client credential.
+    let is_composer_audit = *request.method() == axum::http::Method::POST
+        && (path == "/composer/api/security-advisories"
+            || path == "/composer/api/security-advisories/");
+
     // A request that presents credentials is always validated below (honest
     // `docker login`, correct audit attribution) — never short-circuited to
     // anonymous. Anonymous Docker bypass applies only when no Authorization sent.
@@ -477,7 +500,7 @@ pub async fn auth_middleware(
     // Anonymous read for non-Docker registries (Maven/raw/npm/…) if configured.
     // Token management, whoami, admin, and all Docker `/v2` paths are excluded.
     if state.config.auth.anonymous_read
-        && (is_read_method || is_npm_audit)
+        && (is_read_method || is_npm_audit || is_composer_audit)
         && !is_docker
         && !is_token_management
         && !is_whoami
@@ -492,17 +515,40 @@ pub async fn auth_middleware(
     // DELETE) are not read methods, so they fall through and still require auth.
     // With the flag off (default), `/v2/` returns 401 + WWW-Authenticate: Basic
     // so `docker login` works and the basic-auth-accepts-api-token contract holds.
+    //
+    // Except the ping when the Docker token service runs (#1226): a ping answered 200 tells
+    // docker the registry wants no credentials, and it never sends the ones `docker login`
+    // stored, so a push fails and a login with any password succeeds. The ping and every 401
+    // on a Docker path then send the client to the token service (Bearer challenge), which
+    // hands out a pull token without credentials and an identity token with them.
+    let docker_tokens = if is_docker {
+        state.docker_tokens.clone()
+    } else {
+        None
+    };
+    let is_docker_ping = path == "/v2" || path == "/v2/";
     if state.config.auth.docker_anon_pull
         && is_read_method
         && is_docker
         && !is_docker_catalog
         && !has_auth_header
+        && !(is_docker_ping && docker_tokens.is_some())
     {
         return anonymous_read_passthrough(request, next).await;
     }
 
     // Compute realm from public_url for WWW-Authenticate header
     let realm = state.config.server.public_url.as_deref().unwrap_or("Nora");
+
+    // A 401: a Basic challenge, or on a Docker path under the token service a Bearer one
+    // naming it, with the scope this request needs.
+    let bearer_challenge = docker_tokens
+        .as_ref()
+        .map(|_| docker_token::challenge(&state, path, is_write_method(request.method())));
+    let deny = |message: &str| match &bearer_challenge {
+        Some(challenge) => docker_token::unauthorized_with(challenge, message),
+        None => unauthorized_response(message, realm),
+    };
 
     // The client address the password lockout counts by.
     let client_ip = extract_client_ip(&request, &state.config.auth.trusted_proxies);
@@ -513,13 +559,76 @@ pub async fn auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok());
 
+    // `dotnet nuget push -k` sends its key as `X-NuGet-ApiKey` and no Authorization (#1210): on
+    // the publish resource, while push is on, the key is a Bearer token and is checked as one.
+    let api_key;
     let auth_header = match auth_header {
         Some(h) => h,
-        None => return unauthorized_response("Authentication required", realm),
+        None => match nuget_api_key(&state, &request) {
+            Some(key) => {
+                api_key = format!("Bearer {key}");
+                api_key.as_str()
+            }
+            None => return deny("Authentication required"),
+        },
     };
 
-    // Try Bearer token first (opaque nra_ tokens, then OIDC JWT)
+    // Try Bearer token first (NORA Docker tokens, then opaque nra_ tokens, then OIDC JWT)
     if let Some(token) = auth_header.strip_prefix("Bearer ") {
+        // 0. A NORA Docker token (#1226): honoured on the Docker paths only, never handed to
+        // the token store or an OIDC provider.
+        if docker_token::is_docker_token(token) {
+            let grant = docker_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.verify(token, docker_token::now_secs()));
+            return match grant {
+                None => deny("Invalid or expired token"),
+                // What anonymous pull serves, nothing more: a write or the catalog is sent
+                // back to the token service for credentials.
+                Some(docker_token::Grant::Anonymous) => {
+                    if is_read_method && !is_docker_catalog {
+                        anonymous_read_passthrough(request, next).await
+                    } else {
+                        deny("authentication required")
+                    }
+                }
+                Some(docker_token::Grant::User {
+                    user,
+                    role,
+                    api_token,
+                }) => {
+                    // Issued on an API token: it speaks for that token, so it is refused once
+                    // the store has the token revoked or expired, at once on this instance.
+                    let (user, role) = match api_token {
+                        None => (user, role),
+                        Some(file_id) => {
+                            match state.tokens.as_ref().map(|s| s.verify_token_id(&file_id)) {
+                                Some(Ok(owner)) => owner,
+                                Some(Err(crate::tokens::TokenError::Storage(e))) => {
+                                    tracing::error!(error = %e, "token store read failed during Docker token check");
+                                    return (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "Token verification unavailable",
+                                    )
+                                        .into_response();
+                                }
+                                Some(Err(_)) | None => return deny("Invalid or expired token"),
+                            }
+                        }
+                    };
+                    if is_write_method(request.method()) && !role.can_write() {
+                        return (StatusCode::FORBIDDEN, "Read-only token").into_response();
+                    }
+                    // Like the Basic identity it was issued for: not namespace-scoped.
+                    request
+                        .extensions_mut()
+                        .insert(NamespaceAuthority::Unrestricted);
+                    request.extensions_mut().insert(AuthenticatedUser(user));
+                    request.extensions_mut().insert(AuthenticatedRole(role));
+                    next.run(request).await
+                }
+            };
+        }
         // 1. Try opaque token (nra_ prefix)
         if let Some(ref token_store) = state.tokens {
             match token_store.verify_token(token) {
@@ -626,18 +735,74 @@ pub async fn auth_middleware(
         // (a random API token or a signed JWT), so a wrong one does not count
         // toward the password lockout: a client replaying an expired token
         // must not lock everyone behind its address out of their passwords.
-        return unauthorized_response("Invalid or expired token", realm);
+        return deny("Invalid or expired token");
     }
 
     // Parse Basic auth
     if !auth_header.starts_with("Basic ") {
-        return unauthorized_response("Basic or Bearer authentication required", realm);
+        return deny("Basic or Bearer authentication required");
     }
 
+    let encoded = &auth_header[6..];
+    let decision = authenticate_basic(&state, client_ip, encoded, request.method(), is_admin).await;
+    match decision {
+        BasicDecision::Authenticated { user, role, .. } => {
+            // Basic-auth identities and opaque (nra_) tokens are not
+            // namespace-scoped (#583 is OIDC-only).
+            request
+                .extensions_mut()
+                .insert(NamespaceAuthority::Unrestricted);
+            request.extensions_mut().insert(AuthenticatedUser(user));
+            request.extensions_mut().insert(AuthenticatedRole(role));
+            next.run(request).await
+        }
+        // Valid credentials, not authorized: not a wrong password, so not
+        // counted.
+        BasicDecision::Forbidden(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
+        BasicDecision::Unauthorized { message, .. } => deny(message),
+        BasicDecision::LockedOut(retry_after) => too_many_failed_attempts(retry_after),
+        BasicDecision::ServiceUnavailable(e) => {
+            tracing::error!(error = %e, "token store read failed during Basic auth fallback");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Token verification unavailable",
+            )
+                .into_response()
+        }
+        BasicDecision::NotConfigured => deny("Basic auth not configured"),
+    }
+}
+
+/// The key `dotnet nuget push -k` sends in `X-NuGet-ApiKey`, on a request to the NuGet publish
+/// resource while push is on (#1210); `None` anywhere else, where the header is not read, as
+/// before push existed.
+fn nuget_api_key<'a>(state: &AppState, request: &'a Request<Body>) -> Option<&'a str> {
+    if !state.config.nuget.push || !request.uri().path().starts_with("/nuget/api/v2/package") {
+        return None;
+    }
+    request
+        .headers()
+        .get("x-nuget-apikey")?
+        .to_str()
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
+/// Check Basic credentials (`encoded`, the header value after `Basic `) for a request with
+/// this method on an admin path or not, from `client_ip`: the htpasswd file and the token
+/// store as [`decide_basic_auth`] rules, under the password lockout as [`lockout_rule`]
+/// rules, with the lockout counts updated. The middleware answers a Basic request with it and
+/// the Docker token service a token request (#1226), so both decide a password alike.
+pub(crate) async fn authenticate_basic(
+    state: &AppState,
+    client_ip: Option<IpAddr>,
+    encoded: &str,
+    method: &Method,
+    is_admin: bool,
+) -> BasicDecision {
     // The account the password lockout counts by: the username at the client
     // address. A header that does not decode to `user:password` is refused
     // below without being counted.
-    let encoded = &auth_header[6..];
     let account = client_ip.zip(basic_credentials(encoded).ok().map(|(user, _)| user));
     let locked_out = account
         .as_ref()
@@ -661,7 +826,7 @@ pub async fn auth_middleware(
                 .auth
                 .as_deref()
                 .map(|_| move |_: &str, _: &str| htpasswd_match);
-            decide_basic_auth(encoded, htpasswd, tokens, request.method(), is_admin)
+            decide_basic_auth(encoded, htpasswd, tokens, method, is_admin)
         }
         // A locked-out account gets no password checked, so no bcrypt runs for it. An API
         // token sent as the password cannot be guessed, so it is still verified, as over
@@ -670,7 +835,7 @@ pub async fn auth_middleware(
             encoded,
             None::<fn(&str, &str) -> bool>,
             tokens,
-            request.method(),
+            method,
             is_admin,
         ),
     };
@@ -682,42 +847,21 @@ pub async fn auth_middleware(
     if let Some((ip, username)) = &account {
         state.auth_failures.count(*ip, username, count);
     }
-    match decision {
-        BasicDecision::Authenticated { user, role } => {
-            // Basic-auth identities and opaque (nra_) tokens are not
-            // namespace-scoped (#583 is OIDC-only).
-            request
-                .extensions_mut()
-                .insert(NamespaceAuthority::Unrestricted);
-            request.extensions_mut().insert(AuthenticatedUser(user));
-            request.extensions_mut().insert(AuthenticatedRole(role));
-            next.run(request).await
-        }
-        // Valid credentials, not authorized: not a wrong password, so not
-        // counted.
-        BasicDecision::Forbidden(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
-        BasicDecision::Unauthorized { message, .. } => unauthorized_response(message, realm),
-        BasicDecision::LockedOut(retry_after) => too_many_failed_attempts(retry_after),
-        BasicDecision::ServiceUnavailable(e) => {
-            tracing::error!(error = %e, "token store read failed during Basic auth fallback");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Token verification unavailable",
-            )
-                .into_response()
-        }
-        BasicDecision::NotConfigured => unauthorized_response("Basic auth not configured", realm),
-    }
+    decision
 }
 
 /// What the Basic branch of [`auth_middleware`] does with a request, as
 /// decided by [`decide_basic_auth`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BasicDecision {
-    /// Valid credentials, authorized: run the request as `user` with `role`.
+    /// Valid credentials, authorized: run the request as `user` with `role`. `api_token` is
+    /// the file id of the API token the password was, `None` for an htpasswd login: what is
+    /// issued on these credentials and outlives the request (a Docker token, #1226) is
+    /// checked against that token again, so its revoke or expiry ends it.
     Authenticated {
         user: String,
         role: crate::tokens::Role,
+        api_token: Option<String>,
     },
     /// Valid credentials, not authorized for this request (403). The
     /// credentials still count as a success for the failure tracker.
@@ -858,6 +1002,7 @@ where
         return BasicDecision::Authenticated {
             user: username.to_string(),
             role: crate::tokens::Role::Write,
+            api_token: None,
         };
     }
 
@@ -870,7 +1015,11 @@ where
                 // identity (#737), so it must clear the admin gate too.
                 BasicDecision::Forbidden("Admin role required")
             } else {
-                BasicDecision::Authenticated { user, role }
+                BasicDecision::Authenticated {
+                    user,
+                    role,
+                    api_token: Some(crate::tokens::file_id(password)),
+                }
             }
         }
         Some(Err(crate::tokens::TokenError::Storage(e))) => BasicDecision::ServiceUnavailable(e),
@@ -1496,6 +1645,7 @@ mod basic_decision_tests {
         BasicDecision::Authenticated {
             user: user.into(),
             role,
+            api_token: None,
         }
     }
 
@@ -1573,6 +1723,19 @@ mod basic_decision_tests {
         want: BasicDecision,
         read: bool,
     ) -> Row {
+        // The identity of the token owner is the token's: the decision names the token it
+        // passed as, which an htpasswd login never does.
+        let want = match want {
+            BasicDecision::Authenticated { user, role, .. } if user == OWNER => {
+                let password = credentials.split_once(':').map_or("", |(_, p)| p);
+                BasicDecision::Authenticated {
+                    user,
+                    role,
+                    api_token: Some(crate::tokens::file_id(password)),
+                }
+            }
+            want => want,
+        };
         Row {
             setup,
             encoded: STANDARD.encode(credentials),
@@ -1991,13 +2154,19 @@ mod integration_tests {
 
     // --- #778: anonymous Docker pull via the `docker_anon_pull` opt-in ---
 
-    /// docker_anon_pull=true: the `GET /v2/` ping is served anonymously
-    /// (200, no challenge) so the Docker client proceeds without credentials.
+    /// docker_anon_pull=true: the anonymous `GET /v2/` ping is a Bearer challenge naming the
+    /// token service, not 200 (#1226): answered 200 it told docker no credentials were wanted,
+    /// so docker never sent the ones `docker login` stored and push failed. An anonymous
+    /// client follows the challenge to a pull token (auth::docker_token).
     #[tokio::test]
-    async fn test_docker_anon_pull_allows_v2_ping() {
+    async fn test_docker_anon_pull_ping_points_at_the_token_service() {
         let ctx = create_test_context_with_docker_anon_pull(&[("admin", "secret")]);
         let response = send(&ctx.app, Method::GET, "/v2/", "").await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let challenge = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        assert!(challenge.starts_with("Bearer realm="), "{challenge}");
     }
 
     /// docker_anon_pull=true: an anonymous manifest read passes the auth
@@ -3634,8 +3803,10 @@ Jd74nq6dNCjpWG4drIsyhqX+
         });
 
         // Wire up the OidcValidator on the existing state
-        let oidc_validator =
-            OidcValidator::new(ctx.state.config.auth.oidc.clone(), reqwest::Client::new());
+        let oidc_validator = OidcValidator::new(
+            ctx.state.config.auth.oidc.clone(),
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
         // We need to rebuild the state with oidc set — use Arc::get_mut or rebuild
         let state = crate::AppState {
             storage: ctx.state.storage.clone(),
@@ -3655,12 +3826,20 @@ Jd74nq6dNCjpWG4drIsyhqX+
             metrics: Arc::new(crate::dashboard_metrics::DashboardMetrics::new()),
             activity: Arc::new(crate::activity_log::ActivityLog::new(50)),
             audit: ctx.state.audit.clone(),
-            docker_auth: Arc::new(crate::registry::DockerAuth::new(reqwest::Client::new(), 5)),
+            docker_auth: Arc::new(crate::registry::DockerAuth::new(
+                crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+                5,
+            )),
+            docker_tokens: None,
             repo_index: Arc::new(crate::repo_index::RepoIndex::new()),
             ui_events: Arc::new(crate::ui::UiEventBus::new()),
-            http_client: reqwest::Client::new(),
-            http_client_no_redirect: reqwest::Client::new(),
-            http_client_same_origin: reqwest::Client::new(),
+            http_client: crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+            http_client_no_redirect: crate::upstream_client::UpstreamClient::unguarded(
+                reqwest::Client::new(),
+            ),
+            http_client_same_origin: crate::upstream_client::UpstreamClient::unguarded(
+                reqwest::Client::new(),
+            ),
             hf_canonical_ids: Arc::default(),
             upload_sessions: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             publish_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
@@ -3669,6 +3848,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
                     crate::config::CurationConfig::default(),
                 ),
                 bypass_token: None,
+                loaded_at: 0,
             })),
             auth_failures: Arc::new(crate::auth::AuthFailureTracker::new(5, 900)),
             oidc: Some(Arc::new(oidc_validator)),
@@ -3677,6 +3857,9 @@ Jd74nq6dNCjpWG4drIsyhqX+
             )),
             proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
             blob_flights: crate::proxy_coalesce::InflightMap::new(),
+            package_fills: crate::proxy_coalesce::InflightMap::new(),
+            manifest_flights: crate::proxy_coalesce::InflightMap::new(),
+            manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
             digest_store: ctx.state.digest_store.clone(),
             signer: ctx.state.signer.clone(),
             leak_finders: ctx.state.leak_finders.clone(),
@@ -3686,6 +3869,8 @@ Jd74nq6dNCjpWG4drIsyhqX+
             ),
             tasks: ctx.state.tasks.clone(),
             maintenance: ctx.state.maintenance.clone(),
+            cache_writes: ctx.state.cache_writes.clone(),
+            nuget_push_slots: ctx.state.nuget_push_slots.clone(),
         };
 
         // Rebuild router with new state
@@ -3695,6 +3880,9 @@ Jd74nq6dNCjpWG4drIsyhqX+
             match reg {
                 crate::registry_type::RegistryType::Raw => {
                     registry_routes = registry_routes.merge(crate::registry::raw_routes());
+                }
+                crate::registry_type::RegistryType::Docker => {
+                    registry_routes = registry_routes.merge(crate::registry::docker_routes());
                 }
                 _ => {}
             }
@@ -3762,6 +3950,95 @@ Jd74nq6dNCjpWG4drIsyhqX+
             StatusCode::OK,
             "Write with main-branch OIDC token should succeed"
         );
+    }
+
+    /// A writer whose OIDC rule scope is `ci-transport/**` reads outside its scope as any reader
+    /// does, and HEAD reaches the outcome GET reaches (#1368): an allowed raw file and Docker
+    /// blob, inside and outside the scope, are served; a refused one is refused by both with the
+    /// same rule and reason.
+    #[tokio::test]
+    async fn test_oidc_scoped_writer_head_decides_as_get() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(TEST_JWKS_JSON, "application/json"),
+            )
+            .mount(&mock_server)
+            .await;
+        let ctx = create_oidc_test_context(&mock_server.uri());
+        let rules = tempfile::TempDir::new().unwrap();
+        let blocklist = rules.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist,
+            r#"{"version": 1, "rules": [
+                {"registry": "docker", "name": "prod/evil", "version": "*", "reason": "blocked image"},
+                {"registry": "raw", "name": "prod/secret*", "version": "*", "reason": "blocked path"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut cfg = (*ctx.state.config).clone();
+        cfg.curation.mode = crate::config::CurationMode::Enforce;
+        cfg.curation.blocklist_path = Some(blocklist.to_str().unwrap().to_string());
+        ctx.state
+            .reloadable
+            .store(Arc::new(crate::ReloadableConfig {
+                curation_engine: crate::build_curation_engine(&cfg).unwrap(),
+                bypass_token: None,
+                loaded_at: 0,
+            }));
+        let blob = b"layer read by a scoped writer";
+        let digest = {
+            use sha2::Digest as _;
+            format!("sha256:{}", hex::encode(sha2::Sha256::digest(blob)))
+        };
+        for name in ["ci-transport/img", "prod/app", "prod/evil"] {
+            ctx.state
+                .storage
+                .put(&format!("docker/{name}/blobs/{digest}"), blob)
+                .await
+                .unwrap();
+        }
+        for key in [
+            "raw/ci-transport/a.bin",
+            "raw/prod/open.bin",
+            "raw/prod/secret.bin",
+        ] {
+            ctx.state.storage.put(key, b"raw bytes").await.unwrap();
+        }
+        let now = now_secs();
+        let token = make_jwt(
+            &mock_server.uri(),
+            "repo:myorg/app:pull_request",
+            "nora",
+            now,
+            now + 600,
+        );
+        let bearer = format!("Bearer {token}");
+        for (url, refused) in [
+            ("/raw/ci-transport/a.bin".to_string(), false),
+            ("/raw/prod/open.bin".to_string(), false),
+            ("/raw/prod/secret.bin".to_string(), true),
+            (format!("/v2/ci-transport/img/blobs/{digest}"), false),
+            (format!("/v2/prod/app/blobs/{digest}"), false),
+            (format!("/v2/prod/evil/blobs/{digest}"), true),
+        ] {
+            let auth = vec![("authorization", bearer.as_str())];
+            let get = send_with_headers(&ctx.app, Method::GET, &url, auth.clone(), "").await;
+            let head = send_with_headers(&ctx.app, Method::HEAD, &url, auth, "").await;
+            let named = |r: &axum::response::Response| {
+                ["x-nora-rule", "x-nora-reason"]
+                    .map(|h| r.headers().get(h).map(|v| v.to_str().unwrap().to_string()))
+            };
+            assert_eq!(head.status(), get.status(), "{url}");
+            assert_eq!(named(&head), named(&get), "{url}");
+            if refused {
+                assert_eq!(get.status(), StatusCode::FORBIDDEN, "{url}");
+                assert!(named(&get)[1].is_some(), "{url}: the reason is named");
+            } else {
+                assert_eq!(get.status(), StatusCode::OK, "{url}");
+            }
+        }
     }
 
     #[tokio::test]

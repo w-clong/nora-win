@@ -8,13 +8,13 @@ use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path;
 use object_store::{
-    Attribute, AttributeValue, Attributes, GetOptions, ObjectStore, ObjectStoreExt,
+    Attribute, AttributeValue, Attributes, GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, WriteMultipart,
 };
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{FileMeta, Result, StorageBackend, StorageError};
+use super::{FileMeta, ListedAsRead, Result, StorageBackend, StorageError};
 
 /// Downloads stream store -> server -> client under backpressure, so a slow
 /// download client paces the store read. object_store's request timeout covers
@@ -25,8 +25,130 @@ use super::{FileMeta, Result, StorageBackend, StorageError};
 /// tolerated download instead.
 const STREAM_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+const PART_SIZE: usize = 5 * 1024 * 1024;
+
+/// Parts of one multipart upload that upload in parallel; the next read waits for one to end.
+const PARTS_IN_FLIGHT: usize = 4;
+
 fn streaming_client_options() -> object_store::ClientOptions {
     object_store::ClientOptions::new().with_timeout(STREAM_ATTEMPT_TIMEOUT)
+}
+
+/// Why the bundle `[tls] ca_cert` names cannot be trusted by the object store client.
+#[derive(Debug, thiserror::Error)]
+pub enum CaBundleError {
+    #[error("tls.ca_cert {path} is not readable: {source}")]
+    Unreadable {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("tls.ca_cert {path} is not a PEM certificate bundle: {source}")]
+    Pem {
+        path: String,
+        source: rustls::pki_types::pem::Error,
+    },
+    #[error("tls.ca_cert {path} holds a certificate that cannot be a trust anchor: {source}")]
+    Anchor { path: String, source: rustls::Error },
+    #[error("tls.ca_cert {path} holds a certificate the storage client cannot take: {source}")]
+    Client {
+        path: String,
+        source: object_store::Error,
+    },
+    #[error("tls.ca_cert {path} holds no certificate")]
+    Empty { path: String },
+}
+
+/// The certificates of the `[tls] ca_cert` bundle, for the S3 and GCS clients to trust next to
+/// the system trust store (#1186); none when the setting is unset. Each one is checked here, as
+/// a trust anchor, so a bundle the client could not take stops the start with its path instead
+/// of failing every request later with nothing about the certificate.
+pub fn root_certificates(
+    ca_cert: Option<&str>,
+) -> std::result::Result<Vec<object_store::Certificate>, CaBundleError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let Some(path) = ca_cert else {
+        return Ok(Vec::new());
+    };
+    let pem = std::fs::read(path).map_err(|source| CaBundleError::Unreadable {
+        path: path.to_string(),
+        source,
+    })?;
+    let at = || path.to_string();
+    let mut anchors = rustls::RootCertStore::empty();
+    let mut roots = Vec::new();
+    for der in CertificateDer::pem_slice_iter(&pem) {
+        let der = der.map_err(|source| CaBundleError::Pem { path: at(), source })?;
+        anchors
+            .add(der.clone())
+            .map_err(|source| CaBundleError::Anchor { path: at(), source })?;
+        roots.push(
+            object_store::Certificate::from_der(&der)
+                .map_err(|source| CaBundleError::Client { path: at(), source })?,
+        );
+    }
+    if roots.is_empty() {
+        return Err(CaBundleError::Empty {
+            path: path.to_string(),
+        });
+    }
+    Ok(roots)
+}
+
+/// `options` trusting `roots` as well. The system trust store stays: object_store verifies
+/// with it plus the roots added here, unless told `with_no_system_certificates`.
+fn trusting(
+    options: object_store::ClientOptions,
+    roots: &[object_store::Certificate],
+) -> object_store::ClientOptions {
+    roots
+        .iter()
+        .cloned()
+        .fold(options, |options, root| options.with_root_certificate(root))
+}
+
+/// The client options `GoogleCloudStorageBuilder::from_env` holds for `env`: the builder's own
+/// default (plain HTTP allowed, for the metadata server) and every `GOOGLE_*` client key, plus
+/// the streaming timeout unless `GOOGLE_TIMEOUT` sets one. Root certificates can only be added
+/// by replacing the builder's options, and this keeps what the environment put there.
+fn gcs_env_client_options(
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> object_store::ClientOptions {
+    use object_store::gcp::GoogleConfigKey;
+    let mut options = object_store::ClientOptions::new().with_allow_http(true);
+    let mut timeout_set = false;
+    for (key, value) in env {
+        let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+            continue;
+        };
+        if !key.starts_with("GOOGLE_") {
+            continue;
+        }
+        if let Ok(GoogleConfigKey::Client(client_key)) = key.to_ascii_lowercase().parse() {
+            timeout_set |= client_key == object_store::ClientConfigKey::Timeout;
+            options = options.with_config(client_key, value);
+        }
+    }
+    if timeout_set {
+        options
+    } else {
+        options.with_config(
+            object_store::ClientConfigKey::Timeout,
+            format!("{}s", STREAM_ATTEMPT_TIMEOUT.as_secs()),
+        )
+    }
+}
+
+/// object_store's reqwest 0.13 has no built-in TLS provider (`rustls-no-provider` keeps
+/// aws-lc-rs out), so install ring; an install Err means a concurrent caller installed it.
+/// Every object_store client must be built after this call: reqwest panics when it builds a
+/// client with no process default provider. Each constructor calls it, so a deployment that
+/// only uses one backend still installs it.
+fn install_ring_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
 }
 
 fn streaming_retry_config() -> object_store::RetryConfig {
@@ -40,7 +162,9 @@ fn streaming_retry_config() -> object_store::RetryConfig {
 /// `object_store` crate. Everything past construction goes through the
 /// [`ObjectStore`] trait, so both providers share one implementation.
 pub struct ObjectStorage {
-    store: Box<dyn ObjectStore>,
+    /// Every call except the maintenance probes waits for the store's answer as long as
+    /// `[storage] answer_timeout_secs` allows (#1182).
+    store: super::answer::Answering,
     /// "s3" or "gcs" — surfaced in /health.
     name: &'static str,
     /// Cached total size in bytes, refreshed by background task.
@@ -59,6 +183,41 @@ pub struct ObjectStorage {
     /// task stalls or dies, the stale flag would otherwise pin readiness forever. A refresh
     /// older than `HEALTH_MAX_STALE_SECS` is treated as unreachable (#872).
     last_refresh_unix: std::sync::atomic::AtomicU64,
+    /// Whether this store's conditional create is known to hold, decided by what the store is
+    /// (AWS S3 by its endpoint), never by a probe (#1210).
+    conditional_create: super::ConditionalCreate,
+}
+
+/// Whether `endpoint` is AWS S3 itself, whose `If-None-Match: *` create is atomic and answers an
+/// error when it cannot be decided: an `https` endpoint under `amazonaws.com` (or
+/// `amazonaws.com.cn`) naming the `s3` service. Any other S3-compatible store is not known to
+/// hold under a fault — MinIO before its fix of quorum-less conditional writes replaced an object,
+/// and its version cannot be told reliably from outside — however well a probe goes.
+fn is_aws_s3_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str().filter(|_| url.scheme() == "https") else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let aws = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    aws && host
+        .split('.')
+        .any(|label| label == "s3" || label.starts_with("s3-"))
+}
+
+/// What an S3 endpoint's conditional create is known to be ([`is_aws_s3_endpoint`]).
+fn s3_conditional_create(endpoint: &str) -> super::ConditionalCreate {
+    if is_aws_s3_endpoint(endpoint) {
+        super::ConditionalCreate::Known
+    } else {
+        super::ConditionalCreate::Unknown(
+            "an S3-compatible store other than AWS S3: its create-if-absent is not known to hold \
+             when the store cannot reach its quorum"
+                .to_string(),
+        )
+    }
 }
 
 impl ObjectStorage {
@@ -76,7 +235,9 @@ impl ObjectStorage {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         virtual_hosted: bool,
+        roots: &[object_store::Certificate],
     ) -> Self {
+        install_ring_provider();
         let url = s3_url.trim_end_matches('/');
         let allow_http = url.starts_with("http://");
 
@@ -86,7 +247,10 @@ impl ObjectStorage {
             .with_region(region)
             // One combined ClientOptions: with_client_options REPLACES the
             // options with_allow_http would have accumulated.
-            .with_client_options(streaming_client_options().with_allow_http(allow_http))
+            .with_client_options(trusting(
+                streaming_client_options().with_allow_http(allow_http),
+                roots,
+            ))
             .with_virtual_hosted_style_request(virtual_hosted)
             .with_retry(streaming_retry_config());
 
@@ -102,12 +266,13 @@ impl ObjectStorage {
         let store = builder.build().expect("Failed to build S3 client");
 
         Self {
-            store: Box::new(store),
+            store: super::answer::Answering::new(Box::new(store)),
             name: "s3",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create(url),
         }
     }
 
@@ -118,13 +283,17 @@ impl ObjectStorage {
     /// `GOOGLE_APPLICATION_CREDENTIALS`, ...), then the instance metadata
     /// server — so GKE Workload Identity and GCE service accounts work with no
     /// key material at all. `base_url` overrides the endpoint for emulators
-    /// (fake-gcs-server) or private access endpoints; an `http://` base_url
-    /// also skips request signing (emulators don't verify signatures).
+    /// or private access endpoints; an `http://` base_url also skips request
+    /// signing (emulators don't verify signatures). object_store still asks the
+    /// credential provider for a token on writes, so an emulator needs a key
+    /// file with `"disable_oauth": true` (see `StorageConfig::gcs_base_url`).
     pub fn new_gcs(
         bucket: &str,
         service_account_path: Option<&str>,
         base_url: Option<&str>,
+        roots: &[object_store::Certificate],
     ) -> Self {
+        install_ring_provider();
         let mut builder = GoogleCloudStorageBuilder::from_env()
             .with_bucket_name(bucket)
             .with_retry(streaming_retry_config());
@@ -142,22 +311,31 @@ impl ObjectStorage {
         }
         if let Some(url) = base_url {
             let allow_http = url.starts_with("http://");
-            builder = builder
-                .with_base_url(url)
-                .with_client_options(streaming_client_options().with_allow_http(allow_http));
+            builder = builder.with_base_url(url).with_client_options(trusting(
+                streaming_client_options().with_allow_http(allow_http),
+                roots,
+            ));
             if allow_http {
                 builder = builder.with_skip_signature(true);
             }
+        } else if !roots.is_empty() {
+            builder = builder
+                .with_client_options(trusting(gcs_env_client_options(std::env::vars_os()), roots));
         }
         let store = builder.build().expect("Failed to build GCS client");
 
         Self {
-            store: Box::new(store),
+            store: super::answer::Answering::new(Box::new(store)),
             name: "gcs",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: super::ConditionalCreate::Unknown(
+                "Google Cloud Storage: not on the list of stores whose create-if-absent NORA \
+                 relies on"
+                    .to_string(),
+            ),
         }
     }
 
@@ -166,12 +344,13 @@ impl ObjectStorage {
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
         Self {
-            store: Box::new(object_store::memory::InMemory::new()),
+            store: super::answer::Answering::new(Box::new(object_store::memory::InMemory::new())),
             name: "s3",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(true),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
         }
     }
 
@@ -179,21 +358,41 @@ impl ObjectStorage {
     /// S3/GCS. Reachability is unknown until the first refresh, as on a real store.
     #[cfg(test)]
     pub(crate) fn over(store: Box<dyn ObjectStore>) -> Self {
+        Self::over_named(store, "s3")
+    }
+
+    /// [`over`](Self::over), as the backend `name` (`"s3"` or `"gcs"`) the store stands for.
+    #[cfg(test)]
+    pub(crate) fn over_named(store: Box<dyn ObjectStore>, name: &'static str) -> Self {
         Self {
-            store,
-            name: "s3",
+            store: super::answer::Answering::new(store),
+            name,
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
         }
+    }
+
+    /// Test-only: the store taken for one whose conditional create is `verdict`, as AWS S3 is.
+    #[cfg(test)]
+    pub(crate) fn with_conditional_create(mut self, verdict: super::ConditionalCreate) -> Self {
+        self.conditional_create = verdict;
+        self
+    }
+
+    /// Test-only handle on the answer policy of the store (#1182).
+    #[cfg(test)]
+    pub(crate) fn answer_policy(&self) -> &super::answer::AnswerPolicy {
+        self.store.policy()
     }
 
     /// Test-only handle on the raw store, for writing objects NORA itself would
     /// never write (e.g. one with no pin metadata).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &dyn ObjectStore {
-        self.store.as_ref()
+        self.store.unbounded()
     }
 
     /// Serve `reachable` to the probes from now on.
@@ -260,6 +459,30 @@ fn decode_object_key(key: &str) -> String {
     key.replace("%2540", "@").replace("%40", "@")
 }
 
+/// `object_store` path parts, percent-decoded once: `Path::from` encodes `%`, `~`, `^`, `#`
+/// and the rest of its set in each part. `None` for a part that decodes to a `/` or to bytes
+/// that are not UTF-8 — no key a NORA write names.
+fn part_as_read(location: &str) -> Option<String> {
+    let parts: Option<Vec<String>> = location
+        .split('/')
+        .map(|part| {
+            let decoded = percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()?;
+            (!decoded.contains('/')).then(|| decoded.into_owned())
+        })
+        .collect();
+    Some(parts?.join("/"))
+}
+
+/// The key a read finds the object at `location` under: the inverse of
+/// `Path::from(encode_object_key(key))` — the parts decoded, then `%40` back to `@`.
+/// [`decode_object_key`] reverses only the `@`, so a listed key holding another encoded
+/// character (`~` as `%7E`) is not the key a `get` or `stat` of it reads (#1172).
+fn key_as_read(location: &str) -> Option<String> {
+    Some(part_as_read(location)?.replace("%40", "@"))
+}
+
 /// User-defined object metadata carrying the SHA-256 integrity pin — written
 /// atomically with the object and returned with every GET/HEAD, so the pin
 /// travels with the bytes (`x-amz-meta-sha256` / `x-goog-meta-sha256`).
@@ -284,11 +507,53 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
         .map(|v| v.as_ref().to_string())
 }
 
+/// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
+/// cannot read a directory is, with what the store answered. Nothing listed before the
+/// failure is returned.
+fn list_err(prefix: &str, e: object_store::Error) -> StorageError {
+    let kind = match &e {
+        object_store::Error::NotFound { .. } => std::io::ErrorKind::NotFound,
+        _ => std::io::ErrorKind::Other,
+    };
+    let answered = map_err(e);
+    let kind = match answered {
+        StorageError::Unavailable(_) => std::io::ErrorKind::TimedOut,
+        _ => kind,
+    };
+    StorageError::ListIncomplete {
+        dir: if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        },
+        kind,
+        cause: Some(answered.to_string()),
+    }
+}
+
 /// Map object_store errors to StorageError.
 fn map_err(e: object_store::Error) -> StorageError {
     match e {
         object_store::Error::NotFound { .. } => StorageError::NotFound,
-        other => StorageError::Network(other.to_string()),
+        other => match super::answer::unanswered_of(other) {
+            Ok(why) => StorageError::Unavailable(why),
+            Err(other) => StorageError::Network(other.to_string()),
+        },
+    }
+}
+
+async fn write_parts(file: &mut tokio::fs::File, writer: &mut WriteMultipart) -> Result<()> {
+    let mut buf = vec![0u8; PART_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write(&buf[..n]);
+        writer
+            .wait_for_capacity(PARTS_IN_FLIGHT)
+            .await
+            .map_err(map_err)?;
     }
 }
 
@@ -307,6 +572,36 @@ impl StorageBackend for ObjectStorage {
             .await
             .map_err(map_err)?;
         Ok(())
+    }
+
+    fn conditional_create(&self) -> super::ConditionalCreate {
+        self.conditional_create.clone()
+    }
+
+    /// `PutMode::Create`: `If-None-Match: *` on S3, `ifGenerationMatch=0` on GCS. The store
+    /// answers that an object is there with a failed precondition; that is `Existing`.
+    async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<super::Created> {
+        if let super::ConditionalCreate::Unknown(why) = &self.conditional_create {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{key}: {why}"),
+            )));
+        }
+        let path = Path::from(encode_object_key(key));
+        let opts = PutOptions {
+            mode: object_store::PutMode::Create,
+            attributes: pin_attributes(sha256),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&path, PutPayload::from(data.to_vec()), opts)
+            .await
+        {
+            Ok(_) => Ok(super::Created::New),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(super::Created::Existing),
+            Err(e) => Err(map_err(e)),
+        }
     }
 
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
@@ -379,7 +674,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(|e| StorageError::Network(e.to_string()))?;
+            .map_err(|e| list_err(prefix, e))?;
 
         Ok(objects
             .into_iter()
@@ -404,7 +699,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(|e| StorageError::Network(e.to_string()))?;
+            .map_err(|e| list_err(prefix, e))?;
 
         // The LIST response already carries size/last_modified — reuse it
         // instead of issuing a HEAD per key (#738).
@@ -422,6 +717,75 @@ impl StorageBackend for ObjectStorage {
             })
             .filter(|(key, _)| !super::is_reserved_signing_key(key))
             .collect())
+    }
+
+    async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        let modified =
+            |meta: &ObjectMeta| meta.last_modified.timestamp().try_into().unwrap_or(0u64);
+        let current_prefix = Path::from(encode_object_key(prefix));
+        let current = self
+            .store
+            .list((!prefix.is_empty()).then_some(&current_prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| list_err(prefix, e))?
+            .into_iter()
+            .filter_map(|meta| {
+                let name = key_as_read(meta.location.as_ref())?;
+                let file = FileMeta {
+                    size: meta.size,
+                    modified: modified(&meta),
+                };
+                Some((name, file))
+            })
+            .filter(|(key, _)| !super::is_reserved_signing_key(key))
+            .collect();
+
+        // Only the S3 backend wrote `@` as `_at_` (NORA 0.9.2 and earlier, before #534); the
+        // GCS backend came in 1.0.1 (#842) and never did. Without `@` both forms are one key.
+        if self.name != "s3" || !prefix.contains('@') {
+            return Ok(ListedAsRead {
+                current,
+                older: None,
+            });
+        }
+        let older_prefix = Path::from(encode_object_key_legacy(prefix));
+        let objects: Vec<_> = self
+            .store
+            .list(Some(&older_prefix))
+            .try_collect()
+            .await
+            .map_err(|e| list_err(prefix, e))?;
+
+        // Named as a read finds them: the prefix as asked, then the rest of the stored key
+        // decoded. `stat`/`get` of that name miss the current form and fall back to this
+        // object. The old form wrote every `@` as `_at_`, so a rest that decodes to an encoded
+        // `@` belongs to an object of the current form under another key.
+        let base = prefix.trim_end_matches('/');
+        let older = objects
+            .into_iter()
+            .filter_map(|meta| {
+                let rest = meta
+                    .location
+                    .as_ref()
+                    .strip_prefix(older_prefix.as_ref())?
+                    .strip_prefix('/')?;
+                let rest = part_as_read(rest)?;
+                if rest.contains("%40") {
+                    return None;
+                }
+                let file = FileMeta {
+                    size: meta.size,
+                    modified: modified(&meta),
+                };
+                Some((format!("{base}/{rest}"), file))
+            })
+            .filter(|(key, _)| !super::is_reserved_signing_key(key))
+            .collect();
+        Ok(ListedAsRead {
+            current,
+            older: Some(older),
+        })
     }
 
     async fn stat(&self, key: &str) -> Option<FileMeta> {
@@ -442,6 +806,21 @@ impl StorageBackend for ObjectStorage {
         Some(FileMeta {
             size: meta.size,
             modified,
+        })
+    }
+
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        // A listed key is the object under its current encoding: a pre-#534 `_at_` copy lists
+        // under its own name (`decode_object_key` leaves `_at_` alone), so a failed HEAD here
+        // says nothing about it, and reading the copy's age instead would date another object.
+        let meta = self
+            .store
+            .head(&Path::from(encode_object_key(key)))
+            .await
+            .ok()?;
+        Some(FileMeta {
+            size: meta.size,
+            modified: meta.last_modified.timestamp().try_into().unwrap_or(0u64),
         })
     }
 
@@ -477,19 +856,30 @@ impl StorageBackend for ObjectStorage {
         // One request whatever the bucket holds: the first page of its listing (the listing
         // is fetched page by page, and only the first is asked for). An empty bucket answers
         // with an empty page, which is an answer.
+        // Asked of the store itself, with the maintenance deadline, not the answer timeout:
+        // `/ready` is decided as before #1182. An answer lets writes through again.
         let reachable = self
             .store
+            .unbounded()
             .list(None)
             .next()
             .await
             .is_none_or(|first| first.is_ok());
         unanswered.0 = None;
+        if reachable {
+            self.store.policy().answered();
+        }
         self.record_reachability(reachable);
+    }
+
+    fn set_answer_timeout(&self, limit: Option<std::time::Duration>) {
+        self.store.policy().set_limit(limit);
     }
 
     async fn refresh_total_size(&self) {
         // The whole listing, as long as it takes; readiness does not wait for it.
-        let result: std::result::Result<Vec<_>, _> = self.store.list(None).try_collect().await;
+        let result: std::result::Result<Vec<_>, _> =
+            self.store.unbounded().list(None).try_collect().await;
         if let Ok(objects) = result {
             let total: u64 = objects.iter().map(|m| m.size).sum();
             self.cached_total_size
@@ -508,9 +898,9 @@ impl StorageBackend for ObjectStorage {
         let encoded = encode_object_key(key);
         let s3_path = Path::from(encoded);
 
-        // Streaming multipart upload: read file in 8 MiB chunks, feed to
-        // WriteMultipart which buffers into 5 MiB parts and uploads in
-        // parallel. Never loads the entire file into RAM (#580).
+        // Streaming multipart upload: read the file one part at a time and
+        // upload at most PARTS_IN_FLIGHT parts in parallel. Never loads the
+        // entire file into RAM (#580).
         let mut file = tokio::fs::File::open(src).await?;
 
         // CANCEL-SAFETY: if dropped between put_multipart and finish,
@@ -530,15 +920,10 @@ impl StorageBackend for ObjectStorage {
             .put_multipart_opts(&s3_path, opts)
             .await
             .map_err(map_err)?;
-        let mut writer = WriteMultipart::new(upload);
-
-        let mut buf = vec![0u8; 8 * 1024 * 1024]; // 8 MiB read buffer
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            writer.write(&buf[..n]);
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+        if let Err(e) = write_parts(&mut file, &mut writer).await {
+            let _ = writer.abort().await;
+            return Err(e);
         }
         writer.finish().await.map_err(map_err)?;
 
@@ -667,6 +1052,308 @@ mod tests {
         );
     }
 
+    /// #1172: the as-read listing names every object by the key a read finds it under — a
+    /// `stat` of the name returns that object — in the current form whatever characters
+    /// `object_store` encodes in the key, and in the old `_at_` form on S3 only; and leaves out
+    /// of the old form an object of the current form whose key starts the same way.
+    #[tokio::test]
+    async fn the_as_read_listing_names_each_object_as_a_read_finds_it() {
+        let sha = hex::encode(sha2::Sha256::digest(b"current"));
+        for (name, object) in [
+            ("s3", ObjectStorage::in_memory()),
+            (
+                "gcs",
+                ObjectStorage::over_named(Box::new(object_store::memory::InMemory::new()), "gcs"),
+            ),
+        ] {
+            let put_raw = |path: &str, data: &'static [u8]| {
+                let path = Path::from(path);
+                let store = object.store();
+                async move {
+                    store
+                        .put(&path, object_store::PutPayload::from_static(data))
+                        .await
+                        .unwrap();
+                }
+            };
+            // As 0.9.2 wrote `go/example.com/m/@v/...`, and a file of the current form under
+            // another key that starts with the same old-form prefix.
+            put_raw("go/example.com/m/_at_v/v1.0.0.zip", b"legacy").await;
+            put_raw("go/example.com/m/_at_v/list", b"v1.0.0\n").await;
+            put_raw("go/example.com/m/_at_v/v~1.zip", b"tilde").await;
+            object
+                .put("go/example.com/m/@v/v1.1.0.zip", b"current", &sha)
+                .await
+                .unwrap();
+            object
+                .put("go/example.com/m/_at_v/@v/v9.zip", b"current", &sha)
+                .await
+                .unwrap();
+            // The current form under every character `object_store` encodes in a key part.
+            let mut written = vec!["go/example.com/m/@v/v1.1.0.zip".to_string()];
+            for c in "\\{^}%`]\"><[~#|*?".chars() {
+                let key = format!("go/example.com/m/@v/v{c}x.zip");
+                object.put(&key, b"current", &sha).await.unwrap();
+                written.push(key);
+            }
+            written.sort_unstable();
+
+            let listed = object
+                .list_with_meta_as_read("go/example.com/m/@v/")
+                .await
+                .unwrap();
+            let mut current: Vec<_> = listed.current.iter().map(|(k, _)| k.clone()).collect();
+            current.sort_unstable();
+            assert_eq!(
+                current, written,
+                "{name}: current names are the keys written"
+            );
+            let older: Option<Vec<_>> = listed.older.as_ref().map(|older| {
+                let mut names: Vec<_> = older.iter().map(|(k, m)| (k.as_str(), m.size)).collect();
+                names.sort_unstable();
+                names
+            });
+            let expected = (name == "s3").then(|| {
+                vec![
+                    ("go/example.com/m/@v/list", 7),
+                    ("go/example.com/m/@v/v1.0.0.zip", 6),
+                    ("go/example.com/m/@v/v~1.zip", 5),
+                ]
+            });
+            assert_eq!(older, expected, "{name}: the old form");
+            for (key, meta) in listed.current.iter().chain(listed.older.iter().flatten()) {
+                let read = object
+                    .stat(key)
+                    .await
+                    .unwrap_or_else(|| panic!("{name}: a read finds {key}"));
+                assert_eq!(
+                    (read.size, read.modified),
+                    (meta.size, meta.modified),
+                    "{name}: {key}"
+                );
+            }
+            assert!(object
+                .list_with_meta_as_read("go/example.com/plain/")
+                .await
+                .unwrap()
+                .older
+                .is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let local = crate::storage::LocalStorage::new(dir.path().to_str().unwrap());
+        assert!(local
+            .list_with_meta_as_read("go/example.com/m/@v/")
+            .await
+            .unwrap()
+            .older
+            .is_none());
+    }
+
+    #[derive(Debug, Default)]
+    struct UploadLog {
+        parts_now: std::sync::atomic::AtomicUsize,
+        most_parts_at_once: std::sync::atomic::AtomicUsize,
+        aborts: std::sync::atomic::AtomicUsize,
+    }
+
+    /// On a paused clock the time of a part passes only when no task can run and no file read is
+    /// open, so a part ends only when the writer waits for it: a store slower than the disk.
+    #[derive(Debug, Default)]
+    struct SlowParts {
+        inner: object_store::memory::InMemory,
+        log: std::sync::Arc<UploadLog>,
+        failing_part: Option<usize>,
+    }
+
+    impl std::fmt::Display for SlowParts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowParts")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SlowParts {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(SlowPartUpload {
+                inner,
+                log: std::sync::Arc::clone(&self.log),
+                failing_part: self.failing_part,
+                parts: 0,
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct SlowPartUpload {
+        inner: Box<dyn object_store::MultipartUpload>,
+        log: std::sync::Arc<UploadLog>,
+        failing_part: Option<usize>,
+        parts: usize,
+    }
+
+    #[async_trait]
+    impl object_store::MultipartUpload for SlowPartUpload {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.log.parts_now.fetch_add(1, SeqCst) + 1;
+            self.log.most_parts_at_once.fetch_max(now, SeqCst);
+            self.parts += 1;
+            let fails = self.failing_part == Some(self.parts);
+            let longer_than_the_part_before = std::time::Duration::from_secs(self.parts as u64);
+            let part = self.inner.put_part(data);
+            let log = std::sync::Arc::clone(&self.log);
+            Box::pin(async move {
+                tokio::time::sleep(longer_than_the_part_before).await;
+                log.parts_now.fetch_sub(1, SeqCst);
+                if fails {
+                    return Err(object_store::Error::Generic {
+                        store: "SlowParts",
+                        source: "the part is refused".into(),
+                    });
+                }
+                part.await
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.log
+                .aborts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    /// A file of many parts uploads to a store slower than the disk with no more than
+    /// `PARTS_IN_FLIGHT` parts at once, so its parts do not collect in memory; the object
+    /// holds the file, in part order, and its pin.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_file_uploads_with_at_most_four_parts_in_flight() {
+        let log = std::sync::Arc::new(UploadLog::default());
+        let storage = ObjectStorage::over(Box::new(SlowParts {
+            log: std::sync::Arc::clone(&log),
+            ..Default::default()
+        }));
+        let mut data = vec![0u8; 13 * PART_SIZE + 1];
+        for (n, part) in data.chunks_mut(PART_SIZE).enumerate() {
+            part.fill(n as u8);
+        }
+        let sha = hex::encode(sha2::Sha256::digest(&data));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("large.bin");
+        std::fs::write(&src, &data).unwrap();
+
+        storage
+            .put_from_path("raw/large.bin", &src, Some(&sha))
+            .await
+            .unwrap();
+
+        let most = log
+            .most_parts_at_once
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(most, 4, "parts in flight at once");
+        let (stored, pin) = storage.get("raw/large.bin").await.unwrap();
+        assert!(stored == data, "the object holds the file");
+        assert_eq!(pin, Some(sha));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_multipart_upload_is_aborted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.bin");
+        std::fs::write(&file, vec![0u8; 6 * PART_SIZE + 1]).unwrap();
+        let opens_but_does_not_read = dir.path();
+        let mut cases: Vec<(&str, &std::path::Path, Option<usize>)> = vec![
+            ("an early part", file.as_path(), Some(2)),
+            ("the last part", file.as_path(), Some(7)),
+        ];
+        // On Unix a directory opens and then fails to read, after the upload has started: one
+        // abort. Windows refuses to open a directory at all (Access Denied), before any part is
+        // uploaded, so there is nothing to abort.
+        #[cfg(unix)]
+        cases.push(("a read of the file", opens_but_does_not_read, None));
+        let _ = opens_but_does_not_read;
+        for (case, src, failing_part) in cases {
+            let log = std::sync::Arc::new(UploadLog::default());
+            let storage = ObjectStorage::over(Box::new(SlowParts {
+                log: std::sync::Arc::clone(&log),
+                failing_part,
+                ..Default::default()
+            }));
+
+            let written = storage.put_from_path("raw/large.bin", src, None).await;
+
+            assert!(written.is_err(), "{case} fails, and so does the write");
+            assert!(
+                matches!(
+                    storage.get("raw/large.bin").await,
+                    Err(StorageError::NotFound)
+                ),
+                "{case} fails: no object"
+            );
+            assert_eq!(
+                log.aborts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{case} fails: one abort"
+            );
+        }
+    }
+
     #[test]
     fn test_backend_name() {
         let storage = ObjectStorage::new(
@@ -676,6 +1363,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         assert_eq!(storage.backend_name(), "s3");
     }
@@ -685,7 +1373,7 @@ mod tests {
     /// The true-path is the background refresh loop against a live store.
     #[tokio::test]
     async fn test_health_check_cached_not_live() {
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         assert!(!storage.health_check().await);
         storage.refresh_reachability().await;
         assert!(!storage.health_check().await);
@@ -711,6 +1399,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -744,6 +1433,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         storage.cached_reachable.store(true, Relaxed);
         storage
@@ -767,7 +1457,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_size_count_leaves_reachability_alone() {
         use std::sync::atomic::Ordering::Relaxed;
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         storage.cached_reachable.store(true, Relaxed);
         storage
             .last_refresh_unix
@@ -782,7 +1472,7 @@ mod tests {
     #[tokio::test]
     async fn test_health_check_expires_when_refresh_stalls() {
         use std::sync::atomic::Ordering::Relaxed;
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         let now = crate::cache_ttl::now_unix();
 
         // A since-dead refresh loop: reachable was true, but the last refresh is ancient.
@@ -866,6 +1556,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
         );
         assert_eq!(storage.backend_name(), "s3");
     }
@@ -876,7 +1567,8 @@ mod tests {
     #[test]
     fn test_gcs_storage_creation_emulator() {
         let _lock = crate::test_env::env_lock();
-        let storage = ObjectStorage::new_gcs("test-bucket", None, Some("http://localhost:4443"));
+        let storage =
+            ObjectStorage::new_gcs("test-bucket", None, Some("http://localhost:4443"), &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -885,7 +1577,7 @@ mod tests {
     #[test]
     fn test_gcs_storage_creation_default_endpoint() {
         let _lock = crate::test_env::env_lock();
-        let storage = ObjectStorage::new_gcs("test-bucket", None, None);
+        let storage = ObjectStorage::new_gcs("test-bucket", None, None, &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -915,6 +1607,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             virtual_hosted,
+            &[],
         );
         assert!(!storage.health_check().await);
         storage.refresh_reachability().await;
@@ -947,6 +1640,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         assert!(!storage
             .size_cache_initialized
@@ -1057,6 +1751,292 @@ mod tests {
     }
 }
 
+/// `[tls] ca_cert` reaches the S3 and GCS clients (#1186), over a TLS store whose certificate a
+/// private CA signed.
+#[cfg(test)]
+mod ca_cert_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Test-only material (tests/fixtures/storage-ca): a private CA, the certificate it signed for
+    // 127.0.0.1 and localhost with its key, and a CA unrelated to both.
+    const STORE_CA: &str = include_str!("../../tests/fixtures/storage-ca/ca.pem");
+    const OTHER_CA: &str = include_str!("../../tests/fixtures/storage-ca/other-ca.pem");
+    const STORE_CERT: &str = include_str!("../../tests/fixtures/storage-ca/store.pem");
+    const STORE_KEY: &str = include_str!("../../tests/fixtures/storage-ca/store-key.pem");
+
+    /// What the store saw: HTTP requests read after a handshake, and handshakes refused.
+    #[derive(Default)]
+    struct Seen {
+        requests: AtomicUsize,
+        refused: AtomicUsize,
+    }
+
+    /// A store over TLS with [`STORE_CERT`] that answers every request 404 (`NoSuchKey`), as S3
+    /// and GCS answer a key they do not hold. Returns its `https://` address.
+    fn private_ca_store() -> (String, Arc<Seen>) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(STORE_CERT.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(STORE_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let seen = Arc::new(Seen::default());
+        let counts = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { continue };
+                let (config, counts) = (config.clone(), counts.clone());
+                std::thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(connection, tcp);
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match tls.read(&mut byte) {
+                                Ok(1) => head.push(byte[0]),
+                                Ok(_) => return,
+                                Err(_) => {
+                                    if tls.conn.is_handshaking() {
+                                        counts.refused.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        counts.requests.fetch_add(1, Ordering::SeqCst);
+                        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>none</Message></Error>";
+                        let answer = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if tls
+                            .write_all(answer.as_bytes())
+                            .and_then(|()| tls.flush())
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    fn bundle(pems: &[&str]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for pem in pems {
+            writeln!(file, "{pem}").unwrap();
+        }
+        file
+    }
+
+    fn roots_of(pems: &[&str]) -> Vec<object_store::Certificate> {
+        let file = bundle(pems);
+        root_certificates(Some(file.path().to_str().unwrap())).unwrap()
+    }
+
+    /// A GCS key file for a store that takes no token (`disable_oauth`): the client asks for
+    /// one on every request, and the fields must be there though nothing reads them.
+    // the macOS verifier refuses a server certificate valid for more than 825 days
+    #[cfg(not(target_vendor = "apple"))]
+    fn no_oauth_key() -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+        )
+        .unwrap();
+        file
+    }
+
+    /// What a store said to a key it does not hold.
+    #[derive(Debug, PartialEq)]
+    enum Answer {
+        /// The store's own answer: not found.
+        NotFound,
+        /// Anything else, including no answer within a few seconds: a client that does not
+        /// trust the store retries the handshake for minutes.
+        Otherwise(String),
+    }
+
+    async fn ask(storage: &ObjectStorage) -> Answer {
+        // CANCEL-SAFETY: a read of a key; dropped at the deadline, it leaves nothing behind.
+        match tokio::time::timeout(std::time::Duration::from_secs(5), storage.get("absent")).await {
+            Ok(Err(StorageError::NotFound)) => Answer::NotFound,
+            Ok(other) => Answer::Otherwise(format!("{:?}", other.map(|_| ()))),
+            Err(_) => Answer::Otherwise("no answer".into()),
+        }
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[tokio::test]
+    async fn an_s3_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
+        let (address, seen) = private_ca_store();
+        // The store's CA second in the bundle: every certificate of it is trusted, not the first.
+        let roots = roots_of(&[OTHER_CA, STORE_CA]);
+        assert_eq!(roots.len(), 2);
+        let storage = ObjectStorage::new(&address, "b", "r", None, None, false, &roots);
+        assert_eq!(ask(&storage).await, Answer::NotFound);
+        assert!(seen.requests.load(Ordering::SeqCst) >= 1);
+        assert_eq!(seen.refused.load(Ordering::SeqCst), 0);
+    }
+
+    /// The control: the same store without the CA is not trusted, and the store sees the
+    /// handshake refused, not a request.
+    #[tokio::test]
+    async fn an_s3_store_signed_by_a_private_ca_is_refused_without_it() {
+        let (address, seen) = private_ca_store();
+        for roots in [Vec::new(), roots_of(&[OTHER_CA])] {
+            let storage = ObjectStorage::new(&address, "b", "r", None, None, false, &roots);
+            assert_ne!(ask(&storage).await, Answer::NotFound);
+        }
+        assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+        assert!(seen.refused.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_gcs_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
+        // The GCS client reads the environment while it is built.
+        let _lock = crate::test_env::env_lock();
+        let (address, seen) = private_ca_store();
+        let key = no_oauth_key();
+        let key = key.path().to_str().unwrap();
+        let refused = ObjectStorage::new_gcs("b", Some(key), Some(&address), &[]);
+        let trusted =
+            ObjectStorage::new_gcs("b", Some(key), Some(&address), &roots_of(&[STORE_CA]));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_ne!(ask(&refused).await, Answer::NotFound);
+            assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+            assert_eq!(ask(&trusted).await, Answer::NotFound);
+            assert!(seen.requests.load(Ordering::SeqCst) >= 1);
+        });
+    }
+
+    #[test]
+    fn a_bundle_that_cannot_be_trusted_is_refused_with_its_path() {
+        assert!(root_certificates(None).unwrap().is_empty());
+        let missing = root_certificates(Some("/nonexistent/ca.pem")).unwrap_err();
+        assert!(
+            matches!(missing, CaBundleError::Unreadable { .. }),
+            "{missing}"
+        );
+        assert!(
+            missing.to_string().contains("/nonexistent/ca.pem"),
+            "{missing}"
+        );
+
+        let text = bundle(&["not a certificate"]);
+        let empty = root_certificates(Some(text.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(empty, CaBundleError::Empty { .. }), "{empty}");
+
+        let broken = bundle(&[
+            STORE_CA,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        ]);
+        let invalid = root_certificates(Some(broken.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(invalid, CaBundleError::Anchor { .. }), "{invalid}");
+
+        // A key is not a certificate: a bundle of the key alone holds none.
+        let key = bundle(&[STORE_KEY]);
+        let keyonly = root_certificates(Some(key.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(keyonly, CaBundleError::Empty { .. }), "{keyonly}");
+    }
+
+    /// The roots are added to the system trust store, not put in its place.
+    #[test]
+    fn the_system_trust_store_stays() {
+        let options = trusting(streaming_client_options(), &roots_of(&[STORE_CA]));
+        assert_eq!(
+            options
+                .get_config_value(&object_store::ClientConfigKey::NoSystemCertificates)
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    /// Without a base URL the GCS client options come from the environment; adding the roots
+    /// replaces them, so they are rebuilt as `GoogleCloudStorageBuilder` reads them.
+    #[test]
+    fn gcs_options_rebuilt_from_the_environment_hold_what_the_builder_reads() {
+        use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
+        use object_store::ClientConfigKey as K;
+        let keys = [
+            K::AllowHttp,
+            K::AllowInvalidCertificates,
+            K::ConnectTimeout,
+            K::ProxyUrl,
+            K::ProxyExcludes,
+            K::Timeout,
+            K::UserAgent,
+            K::PoolIdleTimeout,
+        ];
+        let os = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        for env in [
+            vec![
+                os("GOOGLE_PROXY_URL", "http://proxy.example:3128"),
+                os("GOOGLE_PROXY_EXCLUDES", "metadata.google.internal"),
+                os("GOOGLE_CONNECT_TIMEOUT", "2s"),
+                os("GOOGLE_TIMEOUT", "7s"),
+                os("GOOGLE_BUCKET", "elsewhere"),
+                os("AWS_TIMEOUT", "1s"),
+                os("PATH", "/bin"),
+            ],
+            vec![os("GOOGLE_USER_AGENT", "nora-test")],
+        ] {
+            let ours = gcs_env_client_options(env.clone());
+            // What `new_gcs` holds without roots: `from_env` over this environment, plus the
+            // streaming timeout when the environment sets none.
+            let mut builder = GoogleCloudStorageBuilder::default();
+            for (key, value) in &env {
+                let key = key.to_str().unwrap();
+                if key.starts_with("GOOGLE_") {
+                    if let Ok(config_key) = key.to_ascii_lowercase().parse::<GoogleConfigKey>() {
+                        builder = builder.with_config(config_key, value.to_str().unwrap());
+                    }
+                }
+            }
+            if !env.iter().any(|(k, _)| k == "GOOGLE_TIMEOUT") {
+                builder = builder.with_config(
+                    GoogleConfigKey::Client(K::Timeout),
+                    format!("{}s", STREAM_ATTEMPT_TIMEOUT.as_secs()),
+                );
+            }
+            for key in &keys {
+                assert_eq!(
+                    ours.get_config_value(key).map(|v| v.replace(' ', "")),
+                    builder
+                        .get_config_value(&GoogleConfigKey::Client(*key))
+                        .map(|v| v.replace(' ', "")),
+                    "{key:?} for {env:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -1068,5 +2048,194 @@ mod proptests {
         fn object_key_roundtrip(key in "[a-z0-9@_./-]{1,100}") {
             prop_assert_eq!(decode_object_key(&encode_object_key(&key)), key);
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_fails_on_a_later_page {
+    //! An object store whose listing answers its first page and fails on the second: `list` and
+    //! `list_with_meta` fail, for S3 and for GCS, rather than answer with the first page.
+    use super::*;
+    use std::io::Write;
+
+    const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken><Contents><Key>raw/a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
+    const DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>"#;
+
+    async fn store_failing_on_page_two() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param(
+                "continuation-token",
+                "page2",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_raw(DENIED, "application/xml"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(FIRST_PAGE, "application/xml"),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A listing that failed part way: incomplete, naming what it listed and the store's answer,
+    /// with nothing about the directories of a local store.
+    fn incomplete<T: std::fmt::Debug>(got: Result<T>, name: &str, method: &str) {
+        match got {
+            Err(e @ StorageError::ListIncomplete { .. }) => {
+                let detail = e.operator_detail();
+                assert!(
+                    detail.contains("raw/") && !detail.contains("lost+found"),
+                    "{name} {method}: {detail}"
+                );
+            }
+            other => panic!("{name} {method}: expected ListIncomplete, got {other:?}"),
+        }
+    }
+
+    /// Every listing method fails as incomplete, and the second page was asked for.
+    async fn both_methods_fail(storage: &ObjectStorage, server: &wiremock::MockServer, name: &str) {
+        incomplete(storage.list("raw/").await, name, "list");
+        incomplete(storage.list_with_meta("raw/").await, name, "list_with_meta");
+        incomplete(
+            storage.list_with_meta_as_read("raw/").await,
+            name,
+            "list_with_meta_as_read",
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked
+                .iter()
+                .filter(|r| r
+                    .url
+                    .query()
+                    .unwrap_or("")
+                    .contains("continuation-token=page2"))
+                .count()
+                >= 3,
+            "{name}: the second page was asked for by every method: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3() {
+        let server = store_failing_on_page_two().await;
+        let storage = ObjectStorage::new(
+            &server.uri(),
+            "b",
+            "us-east-1",
+            Some("access"),
+            Some("secret"),
+            false,
+            &[],
+        );
+        both_methods_fail(&storage, &server, "s3").await;
+    }
+
+    #[test]
+    fn gcs() {
+        // The GCS client reads the environment while it is built.
+        let _lock = crate::test_env::env_lock();
+        let mut key = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            key,
+            r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = store_failing_on_page_two().await;
+            let storage = ObjectStorage::new_gcs(
+                "b",
+                Some(key.path().to_str().unwrap()),
+                Some(&server.uri()),
+                &[],
+            );
+            both_methods_fail(&storage, &server, "gcs").await;
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod conditional_create {
+    //! Which object stores NORA takes for ones whose create-if-absent holds (#1210), and what
+    //! `put_if_absent` does on each side of that list.
+    use super::*;
+    use crate::storage::{ConditionalCreate, Created};
+
+    /// AWS S3 endpoints over https are on the list; any other address — a self-hosted S3, AWS
+    /// over plain http, a host that only looks like AWS — is not.
+    #[test]
+    fn only_aws_s3_over_https_is_on_the_list() {
+        for endpoint in [
+            "https://s3.amazonaws.com",
+            "https://s3.eu-central-1.amazonaws.com",
+            "https://bucket.s3.us-east-1.amazonaws.com/",
+            "https://s3-eu-west-1.amazonaws.com",
+            "https://s3.cn-north-1.amazonaws.com.cn",
+            "https://S3.EU-WEST-1.AMAZONAWS.COM",
+            " https://s3.amazonaws.com ",
+        ] {
+            assert!(is_aws_s3_endpoint(endpoint), "{endpoint}");
+            assert_eq!(s3_conditional_create(endpoint), ConditionalCreate::Known);
+        }
+        for endpoint in [
+            "http://127.0.0.1:9000",
+            "http://minio:9000",
+            "https://minio.example.com",
+            "http://s3.amazonaws.com",
+            "https://storage.googleapis.com",
+            "https://s3.amazonaws.com.evil.example",
+            "https://amazonaws.com",
+            "https://ec2.us-east-1.amazonaws.com",
+            "https://s3.amazonaws.com@minio.example.com",
+            "s3.amazonaws.com",
+            "",
+        ] {
+            assert!(!is_aws_s3_endpoint(endpoint), "{endpoint}");
+            assert!(
+                matches!(
+                    s3_conditional_create(endpoint),
+                    ConditionalCreate::Unknown(_)
+                ),
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// A store off the list refuses a conditional create and writes nothing; one on it creates a
+    /// key once and tells a later writer the key is there, leaving the first bytes.
+    #[tokio::test]
+    async fn a_conditional_create_is_made_only_on_a_store_on_the_list() {
+        use sha2::Digest as _;
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        let off = ObjectStorage::in_memory();
+        assert!(matches!(
+            off.conditional_create(),
+            ConditionalCreate::Unknown(_)
+        ));
+        assert!(off.put_if_absent("raw/k", b"a", &sha(b"a")).await.is_err());
+        assert!(off.list("").await.unwrap().is_empty());
+
+        let on = ObjectStorage::in_memory().with_conditional_create(ConditionalCreate::Known);
+        assert_eq!(
+            on.put_if_absent("raw/k", b"a", &sha(b"a")).await.unwrap(),
+            Created::New
+        );
+        assert_eq!(
+            on.put_if_absent("raw/k", b"b", &sha(b"b")).await.unwrap(),
+            Created::Existing
+        );
+        assert_eq!(&on.get("raw/k").await.unwrap().0[..], b"a");
     }
 }

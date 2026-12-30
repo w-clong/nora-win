@@ -15,10 +15,13 @@ const READS: &[&str] = &[
     "list",
     "list_internal",
     "list_with_meta",
+    "list_with_meta_as_read",
     "stat",
+    "stat_exact",
     "total_size",
     "backend_name",
     "pin",
+    "conditional_create",
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

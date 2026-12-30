@@ -26,8 +26,10 @@
 // futex contention under many async workers; mimalloc's per-thread heaps avoid it. Feature
 // `mimalloc` is on by default; `--no-default-features` falls back to the system allocator.
 // Declaring the static needs no unsafe here (the GlobalAlloc impl lives in the crate), so
-// `#![forbid(unsafe_code)]` still holds.
+// `#![forbid(unsafe_code)]` still holds. The unit tests count allocations instead (the
+// `allocation-counter` dev-dependency is their global allocator, #1305).
 #[cfg(feature = "mimalloc")]
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -37,11 +39,13 @@ mod audit;
 mod auth;
 mod backup;
 mod cache_ttl;
+mod cache_writes;
 mod circuit_breaker;
 mod cleanup;
 mod config;
 mod curation;
 mod dashboard_metrics;
+mod datetime;
 mod digest_quarantine;
 mod docker_key_migration;
 #[cfg(feature = "fault-injection")]
@@ -50,11 +54,14 @@ mod gc;
 mod hash_pin_store;
 mod health;
 mod import;
+mod log_file;
 mod log_redact;
 mod metrics;
 mod migrate;
 mod mirror;
 mod openapi;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod process_limits;
 mod proxy_coalesce;
 mod rate_limit;
 mod registry;
@@ -64,18 +71,24 @@ mod request_id;
 mod retention;
 mod secrets;
 mod server_conn;
+mod shared_cache;
 mod signing;
 mod storage;
 mod storage_watch;
+mod store_answer;
 mod supervise;
 mod tokens;
 mod ui;
+mod upstream_client;
+mod url_userinfo;
 mod validation;
 
 #[cfg(test)]
 mod test_env;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod upstream_connect_tests;
 
 use arc_swap::ArcSwap;
 use axum::{body::Bytes, extract::DefaultBodyLimit, http::HeaderValue, middleware, Router};
@@ -260,15 +273,22 @@ async fn gc_pass(
     result
 }
 
-/// The line the GC scheduler logs when a pass ends. Files evicted by
+/// The line the GC scheduler logs when a pass ends: whether the pass checked everything it was
+/// meant to (`complete`) or skipped a phase it could not read in full (`incomplete`, with the
+/// phases and why), and the report-only prefixes it could not count. Files evicted by
 /// `[gc] proxy_cache_max_bytes` are counted apart from the orphans: they are neither in
 /// `deleted` nor in its `bytes_freed`.
 fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
     let eviction = &result.proxy_cache_eviction;
-    if dry_run {
+    let outcome = if result.incomplete() {
+        "incomplete"
+    } else {
+        "complete"
+    };
+    let mut line = if dry_run {
         // A dry pass deletes nothing: its counts are what a real pass would take.
-        return format!(
-            "GC scheduler: dry run in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
+        format!(
+            "GC scheduler: dry run {outcome} in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
             result.duration_secs,
             result.orphaned,
             result.bytes_freed,
@@ -276,19 +296,122 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
             eviction.bytes_freed,
             result.metadata_phantoms_removed,
             result.skipped_recent
-        );
+        )
+    } else {
+        format!(
+            "GC scheduler: {outcome} in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
+            result.duration_secs,
+            result.orphaned,
+            result.deleted,
+            result.bytes_freed,
+            eviction.evicted_files,
+            eviction.bytes_freed,
+            result.metadata_phantoms_removed,
+            result.skipped_recent
+        )
+    };
+    let skipped: Vec<String> = result
+        .failed_phases()
+        .map(|(phase, why)| format!("{phase} ({why})"))
+        .collect();
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+        // A phase is skipped on its own inputs: that says nothing of how the others did.
+        line.push_str(" — skipping a phase does not undo what the other phases changed");
     }
-    format!(
-        "GC scheduler: done in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
-        result.duration_secs,
-        result.orphaned,
-        result.deleted,
-        result.bytes_freed,
-        eviction.evicted_files,
-        eviction.bytes_freed,
-        result.metadata_phantoms_removed,
-        result.skipped_recent
-    )
+    if !result.uncounted.is_empty() {
+        line.push_str(&format!(
+            " — not counted (listing failed): {}",
+            result.uncounted.join(", ")
+        ));
+    }
+    line
+}
+
+/// What a retention pass left alone because its age was unknown: the count, even when it is
+/// nothing, and per rule a few of the versions by name.
+fn print_retention_skipped(result: &retention::RetentionResult) {
+    for line in retention_skipped_lines(result) {
+        println!("{line}");
+    }
+}
+
+/// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
+/// incomplete when it left a registry alone because a listing failed or a version because
+/// its age was unknown, or when a step failed, all named.
+fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
+    let totals = format!(
+        "{:.1}s — {} versions, {} keys, {} bytes freed",
+        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
+    );
+    if result.is_complete() {
+        return (true, format!("Retention scheduler: complete in {totals}"));
+    }
+    let mut line = format!("Retention scheduler: incomplete in {totals}");
+    let skipped: Vec<String> = result
+        .skipped
+        .iter()
+        .filter_map(|s| match s {
+            retention::Skipped::Registry(registry, why) => {
+                Some(format!("{} ({why})", registry.as_str()))
+            }
+            retention::Skipped::Version(_) => None,
+        })
+        .chain(match result.skipped_versions().count() {
+            0 => None,
+            n => Some(format!("{n} versions (age unknown, kept by this pass)")),
+        })
+        .collect();
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+    }
+    if !result.failures.is_empty() {
+        let failed: Vec<String> = result.failures.iter().map(ToString::to_string).collect();
+        line.push_str(&format!(" — failed: {}", failed.join("; ")));
+    }
+    (false, line)
+}
+
+fn retention_applied_detail(result: &retention::RetentionResult) -> String {
+    let mut detail = format!(
+        "keys={} bytes_freed={} duration={:.1}s",
+        result.deleted_keys, result.bytes_freed, result.duration_secs
+    );
+    for retention::Failure { registry, step, .. } in &result.failures {
+        detail.push_str(&match step {
+            retention::FailedStep::Delete { name, version, .. } => {
+                format!(" delete_failed={registry}:{name}@{version}")
+            }
+            retention::FailedStep::Rebuild { repo } => format!(" rebuild_failed={registry}/{repo}"),
+        });
+    }
+    detail
+}
+
+/// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
+/// registries a listing of which failed, and the versions of unknown age, kept by this
+/// pass. Both counts are printed even when they are nothing.
+fn retention_skipped_lines(result: &retention::RetentionResult) -> Vec<String> {
+    let registries = result
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, retention::Skipped::Registry(..)))
+        .count();
+    let versions = result.skipped_versions().count();
+    let mut lines = vec![
+        format!(
+            "  Registries skipped: {registries} (a listing failed; nothing of them deleted from \
+             the failure on)"
+        ),
+        format!("  Versions skipped:   {versions} (age unknown, kept by this pass)"),
+    ];
+    lines.extend(
+        result
+            .skipped_report(retention::SKIPPED_EXAMPLES)
+            .into_iter()
+            .map(|line| format!("    {line}")),
+    );
+    lines
 }
 
 /// One retention pass of the scheduler; a pass that deleted keys marks every repository
@@ -308,7 +431,7 @@ async fn retention_pass(
     if !dry_run && result.deleted_keys > 0 {
         repo_index.invalidate_all();
     }
-    if result.planned > 0 {
+    if result.planned > 0 || !result.failures.is_empty() {
         audit.log(audit::AuditEntry::new(
             if dry_run {
                 "retention-dry-run"
@@ -325,10 +448,7 @@ async fn retention_pass(
                     result.bytes_freed, result.duration_secs
                 )
             } else {
-                format!(
-                    "keys={} bytes_freed={} duration={:.1}s",
-                    result.deleted_keys, result.bytes_freed, result.duration_secs
-                )
+                retention_applied_detail(&result)
             },
         ));
     }
@@ -375,6 +495,16 @@ pub fn acquire_publish_lock(locks: &PublishLocks, key: &str) -> Arc<tokio::sync:
 pub struct ReloadableConfig {
     pub curation_engine: curation::CurationEngine,
     pub bypass_token: Option<ProtectedString>,
+    /// When this configuration took effect (unix seconds), later at every reload: what a
+    /// registry serves may change with it, so a response it rewrites is no older than this.
+    pub loaded_at: i64,
+}
+
+impl ReloadableConfig {
+    /// The bypass token of this version of the config.
+    pub fn bypass(&self) -> Option<&str> {
+        self.bypass_token.as_ref().map(|t| t.expose())
+    }
 }
 
 /// The configuration handlers read, replaceable while the server runs.
@@ -428,17 +558,19 @@ pub struct AppState {
     pub activity: Arc<ActivityLog>,
     pub audit: Arc<AuditLog>,
     pub docker_auth: Arc<registry::DockerAuth>,
+    /// The Docker token service's signing key, when `docker_anon_pull` runs it (#1226).
+    pub(crate) docker_tokens: Option<Arc<auth::docker_token::DockerTokens>>,
     pub repo_index: Arc<RepoIndex>,
     /// Broadcast bus for repository-change events; drives the web UI's
     /// real-time refresh (SSE on `/api/ui/events`).
     pub ui_events: Arc<ui::UiEventBus>,
-    pub http_client: reqwest::Client,
+    pub http_client: upstream_client::UpstreamClient,
     /// The same client, except that it never follows a redirect: for a format whose answer
     /// depends on what each hop said (hf: the commit rides on the Hub's redirect).
-    pub http_client_no_redirect: reqwest::Client,
+    pub http_client_no_redirect: upstream_client::UpstreamClient,
     /// The same client, except that it follows a redirect only on the origin of the URL asked
     /// (npm tarballs: a private package's name goes to no other host).
-    pub http_client_same_origin: reqwest::Client,
+    pub http_client_same_origin: upstream_client::UpstreamClient,
     /// Canonical repo ids the Hugging Face upstream named, for curation of aliases (#579).
     pub hf_canonical_ids: Arc<registry::hf::CanonicalIds>,
     pub upload_sessions: Arc<RwLock<HashMap<String, registry::docker::UploadSession>>>,
@@ -454,9 +586,15 @@ pub struct AppState {
     /// Single-flight coalescer for the proxy cache-miss path: collapses a
     /// thundering herd of concurrent requests for the same key into one
     /// upstream fetch (#595). In-memory and rebuildable (empty after restart).
-    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<Bytes>,
+    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<registry::npm::Revalidated>,
     /// Docker blob fills in flight, shared by every request for the blob (#1003).
-    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::SpoolShare>,
+    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::BlobShare>,
+    pub(crate) package_fills: proxy_coalesce::InflightMap<registry::PackageFill>,
+    /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
+    /// round of upstream requests (#1192). In-memory and rebuildable.
+    pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
+    /// Docker tags no upstream has, for `[docker] miss_ttl` seconds (#1192).
+    pub(crate) manifest_misses: Arc<registry::docker::MissCache>,
     pub digest_store: Arc<digest_quarantine::DigestStore>,
     /// Repository index signer (rpm/deb). `None` = indexes are unsigned.
     pub signer: Option<Arc<signing::RepoSigner>>,
@@ -475,6 +613,20 @@ pub struct AppState {
     pub(crate) tasks: Arc<supervise::Supervisor>,
     /// The maintenance loop's heartbeat, which `tasks` reads.
     pub(crate) maintenance: Arc<supervise::Heartbeat>,
+    /// Cache writes running after their response; a graceful stop waits for them.
+    pub(crate) cache_writes: cache_writes::CacheWrites,
+    /// Pushes of NuGet packages received at once (`nuget.push_limits.slots`).
+    pub(crate) nuget_push_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Whether a proxied answer is left uncached: the object store left the current request
+/// unanswered, and a write to it would wait behind it (#1182). One debug line per skipped key.
+fn skip_cache_write(key: &str) -> bool {
+    let skip = storage::answer::unanswered_in_this_request();
+    if skip {
+        tracing::debug!(key, "object store did not answer this request; not cached");
+    }
+    skip
 }
 
 impl AppState {
@@ -486,6 +638,13 @@ impl AppState {
     /// The leak-detection matchers of the current configuration.
     pub fn leak_finders(&self) -> arc_swap::Guard<Arc<metrics::LeakFinders>> {
         self.leak_finders.load()
+    }
+
+    /// One version of the reloadable curation config — engine and bypass token together — held
+    /// for a whole request, across its awaits. A decision that reads the engine and the token
+    /// through two loads can see two versions when a reload lands between them (#1368).
+    pub fn curation_snapshot(&self) -> Arc<ReloadableConfig> {
+        self.reloadable.load_full()
     }
 
     /// Shorthand for the curation bypass token from the reloadable config.
@@ -508,39 +667,67 @@ impl AppState {
     /// Guarantees that `repo_index.invalidate()` is called AFTER the write completes,
     /// avoiding the race condition where invalidation fires before the file lands on S3.
     pub fn spawn_cache(&self, registry: &'static str, key: String, data: Bytes) {
+        if skip_cache_write(&key) {
+            return;
+        }
         let storage = self.storage.clone();
         let repo_index = Arc::clone(&self.repo_index);
-        tokio::spawn(
-            std::panic::AssertUnwindSafe(async move {
-                if storage.put(&key, &data).await.is_ok() {
-                    repo_index.invalidate(registry);
-                }
-            })
-            .catch_unwind()
-            .map(|r| {
-                if let Err(e) = r {
-                    tracing::error!(panic = ?e, "background cache task panicked");
-                }
-            }),
-        );
+        self.cache_writes.spawn(registry, async move {
+            if storage.put(&key, &data).await.is_ok() {
+                repo_index.invalidate(registry);
+            }
+        });
     }
 
     /// Like [`spawn_cache`], but skips the write if the key already exists (immutable artifacts).
     pub fn spawn_cache_immutable(&self, registry: &'static str, key: String, data: Bytes) {
+        if skip_cache_write(&key) {
+            return;
+        }
         let storage = self.storage.clone();
         let repo_index = Arc::clone(&self.repo_index);
-        tokio::spawn(
-            std::panic::AssertUnwindSafe(async move {
-                if storage.stat(&key).await.is_none() && storage.put(&key, &data).await.is_ok() {
-                    repo_index.invalidate(registry);
-                }
-            })
-            .catch_unwind()
-            .map(|r| {
-                if let Err(e) = r {
-                    tracing::error!(panic = ?e, "background cache task panicked");
-                }
-            }),
+        self.cache_writes.spawn(registry, async move {
+            if storage.stat(&key).await.is_none() && storage.put(&key, &data).await.is_ok() {
+                repo_index.invalidate(registry);
+            }
+        });
+    }
+}
+
+/// Wait for the stopped schedulers and for the cache writes in flight, together, for at most
+/// `within`; warn of what is still running when it passes. A cache write left running is
+/// dropped with the process; storage writes are atomic, so it leaves no partial file.
+async fn finish_background_work(
+    schedulers: Vec<tokio::task::JoinHandle<()>>,
+    cache_writes: &cache_writes::CacheWrites,
+    within: std::time::Duration,
+) {
+    info!(
+        schedulers = schedulers.len(),
+        "Waiting for background schedulers and cache writes to finish ({}s timeout)...",
+        within.as_secs()
+    );
+    let schedulers_done = async {
+        // CANCEL-SAFETY: timeout wraps join_all of scheduler handles. On timeout, the
+        // JoinHandles are dropped which cancels the spawned tasks — this is intentional
+        // since we're shutting down and don't need their results.
+        tokio::time::timeout(within, futures::future::join_all(schedulers))
+            .await
+            .is_ok()
+    };
+    let (schedulers_done, writes_left) = tokio::join!(schedulers_done, cache_writes.finish(within));
+    if !schedulers_done {
+        warn!(
+            "Background schedulers did not finish within {}s, proceeding with shutdown",
+            within.as_secs()
+        );
+    }
+    if writes_left > 0 {
+        warn!(
+            cache_writes = writes_left,
+            "Cache writes still running after {}s are dropped; those artifacts are fetched \
+             from the upstream again",
+            within.as_secs()
         );
     }
 }
@@ -549,15 +736,7 @@ impl AppState {
 ///
 /// `http://user:pass@proxy:3128` → `http://***@proxy:3128`
 fn sanitize_proxy_url(url: &str) -> String {
-    // Try to find userinfo (anything before @ in authority)
-    if let Some(at_pos) = url.find('@') {
-        // Find the scheme separator
-        let scheme_end = url.find("://").map(|p| p + 3).unwrap_or(0);
-        if at_pos > scheme_end {
-            return format!("{}***@{}", &url[..scheme_end], &url[at_pos + 1..]);
-        }
-    }
-    url.to_string()
+    url_userinfo::masked(url).into_owned()
 }
 
 /// Log detected outbound proxy configuration from environment variables.
@@ -604,6 +783,35 @@ fn build_http_client(
     no_proxy: bool,
     redirect: reqwest::redirect::Policy,
 ) -> reqwest::Client {
+    http_client_builder(tls, timeout, no_proxy, redirect)
+        .build()
+        .expect("Failed to build HTTP client")
+}
+
+/// The builder of an upstream client of `nora serve`, for a redirect policy: the shared
+/// builder with no request timeout of its own (each request sets its format's
+/// `proxy_timeout`), and `server.upstream_connect_timeout` for a connection to become ready,
+/// unless it is `0` (#1361). A request timeout shorter than it ends the attempt first.
+pub(crate) fn serve_upstream_builder(
+    config: &Config,
+    redirect: Option<reqwest::redirect::Policy>,
+) -> reqwest::ClientBuilder {
+    let builder = http_client_builder(&config.tls, None, false, redirect.unwrap_or_default());
+    match config.server.upstream_connect_timeout {
+        0 => builder,
+        secs => builder.connect_timeout(std::time::Duration::from_secs(secs)),
+    }
+}
+
+/// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
+/// settings and custom CA. The upstream clients of `nora serve` finish it themselves
+/// ([`upstream_client::upstream_clients`]).
+fn http_client_builder(
+    tls: &TlsConfig,
+    timeout: Option<std::time::Duration>,
+    no_proxy: bool,
+    redirect: reqwest::redirect::Policy,
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::ClientBuilder::new()
         .user_agent(USER_AGENT)
         .redirect(redirect);
@@ -638,24 +846,29 @@ fn build_http_client(
         }
     }
 
-    builder.build().expect("Failed to build HTTP client")
+    builder
 }
 
-/// The client that never follows a redirect, for a format whose answer depends on what each
-/// hop said (hf: the commit rides on the Hub's redirect). Built by [`build_http_client`]
-/// (custom CA, user agent, proxy settings); the test context builds it here too, so the
-/// tests run against the very client the server uses.
-pub(crate) fn build_no_redirect_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, reqwest::redirect::Policy::none())
-}
-
-/// The client that follows a redirect only on the origin (scheme, host and port) of the URL
-/// asked, up to reqwest's default ten hops, for a format whose upstream names a private package
-/// in the path: a hop to another origin is handed back unfollowed, so that name and the request
-/// go to no host NORA was not given. Built by [`build_http_client`], here for the test context
-/// too.
-pub(crate) fn build_same_origin_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, same_origin_redirects())
+/// The `[tls] ca_cert` certificates for the S3 or GCS client, read where a store is built so a
+/// deployment on local storage never reads them for it. A bundle that cannot be read or taken
+/// stops the start as a configuration error (#1186), through the exit that waits for the log file.
+fn storage_root_certificates(tls: &TlsConfig) -> Result<Vec<storage::RootCertificate>, Exit> {
+    match storage::root_certificates(tls.ca_cert.as_deref()) {
+        Ok(roots) => {
+            if !roots.is_empty() {
+                info!(
+                    count = roots.len(),
+                    "Object store trusts the tls.ca_cert certificates too"
+                );
+            }
+            Ok(roots)
+        }
+        Err(e) => {
+            error!(error = %e, "Cannot start with this configuration");
+            eprintln!("nora: {e}");
+            Err(Exit(config::EXIT_CONFIG))
+        }
+    }
 }
 
 /// Each redirect is decided by [`nora_registry::npm_links::next_hop`]: one the credential may go
@@ -790,9 +1003,20 @@ pub(crate) fn request_layers(router: Router<AppState>, state: &AppState) -> Rout
             state.clone(),
             auth::auth_middleware,
         ))
+        // Outside auth, so a token or user looked up in a store that did not answer counts
+        // too; inside the panic guard, which answers its 500 as it is (#1182).
+        .layer(middleware::from_fn(
+            store_answer::unanswered_store_middleware,
+        ))
         // Outermost of these, so a panic in auth, a middleware or a handler answers 500
         // (counted by the metrics layer outside) and the panic message goes to the log only.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        // Outside all of them, so it judges the final response — the handler's, auth's 401, a
+        // limiter's 429, a store's 503 or the panic guard's 500 — before it leaves (GHSA-x5jx-6r5j-hjj9).
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            shared_cache::shared_cache_policy,
+        ))
 }
 
 #[cfg(test)]
@@ -977,8 +1201,8 @@ mod panic_strategy_tests {
     /// What can turn a feature on without `--features` is held to the forms listed here, and
     /// anything else fails: no package of the workspace has a build script (`build.rs`, or
     /// `package.build`), which could print `cargo:rustc-cfg=feature="…"`; no directory of the
-    /// repository has a Cargo config (`.cargo/`), whose `rustflags` or `[env]` would reach every
-    /// build run under it; the features are [`FEATURES`]; the manifests hold only the listed
+    /// repository has a Cargo config (`.cargo/config.toml`, or any file of `.cargo/` but the
+    /// `audit.toml` cargo audit reads), whose `rustflags` or `[env]` would reach every build run under it; the features are [`FEATURES`]; the manifests hold only the listed
     /// tables and profile keys.
     #[test]
     fn the_build_inputs_are_the_listed_ones() {
@@ -1008,8 +1232,17 @@ mod panic_strategy_tests {
         let mut dirs = Vec::new();
         repository_dirs(root, &mut dirs);
         assert!(dirs.contains(&root.join("nora-registry/src")));
+        // A `.cargo/` may hold only `audit.toml`, which cargo audit reads and no build does (RustSec
+        // ignores with their reasons); a `config.toml` or `config` there, or anything else, fails.
         for dir in dirs {
-            assert!(!dir.join(".cargo").exists(), "{}/.cargo", dir.display());
+            let cargo_dir = dir.join(".cargo");
+            if !cargo_dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&cargo_dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert_eq!(name, "audit.toml", "{}/.cargo/{name:?}", dir.display());
+            }
         }
 
         let manifest = read(root.join("nora-registry/Cargo.toml"));
@@ -2132,19 +2365,57 @@ mod bind_tests {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Before the runtime opens its first descriptor: the runtime itself needs some (#1321).
+    let open_files = process_limits::raise_open_files();
+    if let Some(line) = process_limits::early_notice(&open_files) {
+        eprintln!("{line}");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Cannot start the async runtime")
+        .block_on(async_main(open_files));
+}
+
+async fn async_main(open_files: process_limits::Outcome) {
     let cli = Cli::parse();
 
     // Initialize logging (JSON for server, plain for CLI commands)
     let is_server = matches!(cli.command, None | Some(Commands::Serve));
-    let _log_guard = init_logging(is_server);
+    let (log_file, log_known) = init_logging(is_server);
+    // Drains the log file when `main` returns, and when a panic unwinds it (a port already
+    // taken): every way out but an exit, which drains it itself.
+    let drained = log_file.drain_on_drop();
 
+    // The audit writer, a task the process cannot run without, ends the process from its own
+    // thread with this hook, the log file drained first, whatever the main task is doing.
+    match run(cli, is_server, log_known, log_file.exit_hook(), open_files).await {
+        Ok(()) => drop(drained),
+        Err(Exit(code)) => log_file.exit_after_logs(code),
+    }
+}
+
+/// A command that ends the process with this code (the healthcheck's 0 included). `main` ends
+/// it through [`log_file::LogFile::exit_after_logs`] instead of returning: a return waits for
+/// every blocking task of the runtime (tokio's `Runtime` drop waits for them without limit), the
+/// exit these commands always had does not.
+#[derive(Debug, PartialEq, Eq)]
+struct Exit(i32);
+
+/// The command `cli` names, up to its end: `Err` carries the code the process exits with.
+async fn run(
+    cli: Cli,
+    is_server: bool,
+    log_known: log_redact::KnownTexts,
+    exit_hook: supervise::ExitHook,
+    open_files: process_limits::Outcome,
+) -> Result<(), Exit> {
     // Healthcheck is a client-side probe (Docker HEALTHCHECK) — handle it before
     // loading the full server config, which it does not need and which can abort
     // (e.g. NORA_PUBLIC_URL is required on a 0.0.0.0 bind).
     if let Some(Commands::Healthcheck { timeout_secs }) = &cli.command {
-        std::process::exit(run_healthcheck(*timeout_secs).await);
+        return Err(Exit(run_healthcheck(*timeout_secs).await));
     }
 
     let config = match Config::load() {
@@ -2153,10 +2424,15 @@ async fn main() {
             // A clean, non-retried stop: the units list EXIT_CONFIG in
             // RestartPreventExitStatus= (#1025).
             error!(error = %e, "Cannot start with this configuration");
-            eprintln!("nora: {e}");
-            std::process::exit(config::EXIT_CONFIG);
+            // stderr is not written through the log filter: the same filter, by hand.
+            eprintln!("nora: {}", log_known.redact_text(&e.to_string()));
+            return Err(Exit(config::EXIT_CONFIG));
         }
     };
+    // The userinfo of a configured upstream that the log filter cannot find by reading a URL
+    // (a password with a space, an address the parser cannot read) is masked wherever it
+    // appears from here on. SIGHUP reloads curation only, so the upstreams do not change.
+    log_known.mask_also(config.userinfo_the_filter_misses());
 
     // Initialize storage based on mode
     let storage = match config.storage.mode {
@@ -2184,6 +2460,7 @@ async fn main() {
                 expose_opt(&config.storage.s3_access_key),
                 expose_opt(&config.storage.s3_secret_key),
                 config.storage.s3_virtual_hosted,
+                &storage_root_certificates(&config.tls)?,
             )
         }
         StorageMode::Gcs => {
@@ -2199,29 +2476,35 @@ async fn main() {
                 &config.storage.bucket,
                 config.storage.gcs_service_account_path.as_deref(),
                 config.storage.gcs_base_url.as_deref(),
+                &storage_root_certificates(&config.tls)?,
             )
         }
     };
+    storage.set_answer_timeout(config.storage.answer_timeout());
 
     // Dispatch to command
     match cli.command {
         None | Some(Commands::Serve) => {
-            run_server(config, storage).await;
+            // Boxed: the server future is larger than the large-future lint allows on the stack.
+            Box::pin(run_server(config, storage, exit_hook, open_files)).await?;
         }
         Some(Commands::Backup { output }) => {
             if let Err(e) = backup::create_backup(&storage, &output).await {
                 error!("Backup failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Restore { input }) => {
             if let Err(e) = backup::restore_backup(&storage, &input).await {
                 error!("Restore failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Gc { apply }) => {
             let dry_run = !apply;
+            if apply {
+                warn_if_server_running(&storage, "gc --apply", "[gc] enabled = true").await;
+            }
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
             // Grace applies to manual GC too: `nora gc --apply` is often run while
             // traffic is live, when in-flight pushes are most likely (#584).
@@ -2279,8 +2562,21 @@ async fn main() {
                     .collect();
                 println!("\nNote: GC does not scan: {}", parts.join(", "));
             }
-            if result.docker_mark_failed {
-                std::process::exit(1);
+            for (phase, why) in result.failed_phases() {
+                println!("  Skipped:           {phase} — {why}");
+            }
+            if result.incomplete() {
+                println!("  Skipping a phase does not undo what the other phases changed.");
+            }
+            if !result.uncounted.is_empty() {
+                println!(
+                    "  Not counted:       {} (listing failed)",
+                    result.uncounted.join(", ")
+                );
+            }
+            // A phase that could not read its input checked nothing: the pass is not clean.
+            if result.incomplete() {
+                return Err(Exit(1));
             }
         }
         Some(Commands::RetentionPlan) => {
@@ -2311,7 +2607,13 @@ async fn main() {
             } else {
                 println!("\nRun `nora retention-apply` to execute.");
             }
-            print_retention_coverage(&storage, &config.retention.rules).await;
+            print_retention_skipped(&result);
+            print_retention_coverage(&config);
+            // A registry whose listing failed was not checked, or a version whose age is unknown was
+            // kept: the run is not clean.
+            if !result.skipped.is_empty() {
+                return Err(Exit(1));
+            }
         }
         Some(Commands::RetentionApply { yes }) => {
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -2344,12 +2646,24 @@ async fn main() {
                 } else {
                     println!("\nNothing to delete.");
                 }
-                print_retention_coverage(&storage, &config.retention.rules).await;
+                print_retention_skipped(&result);
+                print_retention_coverage(&config);
+                // A registry whose listing failed was not checked, or a version whose age is unknown was
+                // kept: the run is not clean.
+                if !result.skipped.is_empty() {
+                    return Err(Exit(1));
+                }
             } else {
+                warn_if_server_running(
+                    &storage,
+                    "retention-apply --yes",
+                    "[retention] enabled = true",
+                )
+                .await;
                 // Real deletions rebuild rpm/deb indexes — sign them with the
                 // same key the server would, or clients start failing
                 // verification after a CLI retention pass.
-                let signer = build_signer(&config, &config.enabled_registries());
+                let signer = build_signer(&config, &config.enabled_registries())?;
                 let result = retention::run_retention(
                     &storage,
                     &cli_publish_locks,
@@ -2362,21 +2676,27 @@ async fn main() {
                 println!("  Versions deleted:   {}", result.planned);
                 println!("  Keys deleted:       {}", result.deleted_keys);
                 println!("  Bytes freed:        {}", result.bytes_freed);
-                if result.planned > 0 {
-                    let audit = AuditLog::new(&config.storage.path, config.audit.mode.clone());
+                if result.planned > 0 || !result.failures.is_empty() {
+                    let audit =
+                        AuditLog::new(&config.storage.path, config.audit.mode.clone(), exit_hook);
                     audit.log(audit::AuditEntry::new(
                         "retention-apply",
                         "cli",
                         &format!("{} versions", result.planned),
                         "*",
-                        &format!(
-                            "keys={} bytes_freed={} duration={:.1}s",
-                            result.deleted_keys, result.bytes_freed, result.duration_secs
-                        ),
+                        &retention_applied_detail(&result),
                     ));
                     audit.shutdown().await;
                 }
-                print_retention_coverage(&storage, &config.retention.rules).await;
+                print_retention_skipped(&result);
+                println!("  Failed steps:       {}", result.failures.len());
+                for failure in &result.failures {
+                    println!("    {failure}");
+                }
+                print_retention_coverage(&config);
+                if !result.is_complete() {
+                    return Err(Exit(1));
+                }
             }
         }
         Some(Commands::Mirror {
@@ -2394,10 +2714,7 @@ async fn main() {
             if let Err(e) = mirror::run_mirror(format, &registry, concurrency, json, &client).await
             {
                 error!("Mirror failed: {}", e);
-                // `process::exit` skips destructors, so the non-blocking file sink would
-                // not flush: the failure line can be missing from NORA_LOG_FILE.
-                drop(_log_guard);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Migrate { from, to, dry_run }) => {
@@ -2410,15 +2727,17 @@ async fn main() {
                     expose_opt(&config.storage.s3_access_key),
                     expose_opt(&config.storage.s3_secret_key),
                     config.storage.s3_virtual_hosted,
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 "gcs" => Storage::new_gcs(
                     &config.storage.bucket,
                     config.storage.gcs_service_account_path.as_deref(),
                     config.storage.gcs_base_url.as_deref(),
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 _ => {
                     error!("Invalid source: '{}'. Use 'local', 's3', or 'gcs'", from);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             };
 
@@ -2431,63 +2750,60 @@ async fn main() {
                     expose_opt(&config.storage.s3_access_key),
                     expose_opt(&config.storage.s3_secret_key),
                     config.storage.s3_virtual_hosted,
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 "gcs" => Storage::new_gcs(
                     &config.storage.bucket,
                     config.storage.gcs_service_account_path.as_deref(),
                     config.storage.gcs_base_url.as_deref(),
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 _ => {
                     error!("Invalid destination: '{}'. Use 'local', 's3', or 'gcs'", to);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             };
 
             if from == to {
                 error!("Source and destination cannot be the same");
-                std::process::exit(1);
+                return Err(Exit(1));
             }
 
             let options = migrate::MigrateOptions { dry_run };
 
             if let Err(e) = migrate::migrate(&source, &dest, options).await {
                 error!("Migration failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Curation { action }) => match action {
             CurationCommand::Validate { file } => {
-                run_curation_validate(&file);
+                run_curation_validate(&file)?;
             }
             CurationCommand::Explain { package } => {
-                run_curation_explain(&config, &package);
+                run_curation_explain(&config, &package)?;
             }
         },
         Some(Commands::Import { action }) => {
             if let Err(e) = import::run(action, &storage, &config).await {
                 error!("Import failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::MigrateDockerKeys { dry_run }) => {
-            let namespace = config
-                .docker
-                .upstreams
-                .first()
-                .map(|u| u.resolved_namespace())
-                .unwrap_or_else(|| "docker.io".to_string());
+            let namespaces = docker_key_migration::upstream_namespaces(&config.docker);
 
             if config.docker.upstreams.len() > 1 {
                 warn!(
-                    namespace = %namespace,
+                    namespaces = ?namespaces,
                     upstream_count = config.docker.upstreams.len(),
-                    "Multiple Docker upstreams configured; using first upstream namespace for migration"
+                    "Multiple Docker upstreams configured; legacy keys move under the first upstream's namespace, copies under every upstream's namespace are kept"
                 );
             }
 
             match docker_key_migration::migrate_docker_keys(
                 &storage,
-                &namespace,
+                &namespaces,
                 docker_key_migration::MigrateDockerKeysOptions { dry_run },
             )
             .await
@@ -2495,12 +2811,12 @@ async fn main() {
                 Ok(stats) => {
                     if stats.failed > 0 {
                         error!("{} keys failed to migrate", stats.failed);
-                        std::process::exit(1);
+                        return Err(Exit(1));
                     }
                 }
                 Err(e) => {
                     error!("Docker key migration failed: {}", e);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             }
         }
@@ -2508,7 +2824,7 @@ async fn main() {
             let expected = expected.to_ascii_lowercase();
             if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
                 error!("--expected must be a 64-character hex SHA-256");
-                std::process::exit(2);
+                return Err(Exit(2));
             }
             match storage.repin(&key, &expected, yes).await {
                 Ok(storage::RepinOutcome::DiskMismatch { disk, expected }) => {
@@ -2518,7 +2834,7 @@ async fn main() {
                         expected = %expected,
                         "re-pin refused: on-disk bytes do not match --expected — the artifact is corrupt. Restore it from backup, then re-pin."
                     );
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
                 Ok(storage::RepinOutcome::AlreadyPinned { hash }) => {
                     println!("Pin already matches {hash} — nothing to do.");
@@ -2544,14 +2860,15 @@ async fn main() {
                 }
                 Err(e) => {
                     error!(key = %key, "re-pin failed: {}", e);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             }
         }
-        // Handled before storage init by the early dispatch above; the process
-        // has already exited by the time control would reach here.
+        // Handled before storage init by the early dispatch above; the command
+        // has already returned by the time control would reach here.
         Some(Commands::Healthcheck { .. }) => unreachable!(),
     }
+    Ok(())
 }
 
 /// Build the repository index signer (#128). `None` disables signing:
@@ -2563,13 +2880,13 @@ async fn main() {
 fn build_signer(
     config: &config::Config,
     enabled: &std::collections::HashSet<RegistryType>,
-) -> Option<Arc<signing::RepoSigner>> {
+) -> Result<Option<Arc<signing::RepoSigner>>, Exit> {
     if !enabled.contains(&RegistryType::Rpm) && !enabled.contains(&RegistryType::Deb) {
-        return None;
+        return Ok(None);
     }
     if !config.signing.enabled {
         info!("repository index signing disabled by config");
-        return None;
+        return Ok(None);
     }
     let path = if !config.signing.key_path.is_empty() {
         std::path::PathBuf::from(&config.signing.key_path)
@@ -2580,7 +2897,7 @@ fn build_signer(
             "repository index signing disabled: storage is not local and signing.key_path \
              is not set (NORA_SIGNING_KEY_PATH)"
         );
-        return None;
+        return Ok(None);
     };
     match signing::RepoSigner::load_or_generate(&path) {
         Ok(signer) => {
@@ -2598,7 +2915,7 @@ fn build_signer(
                      Provision one key and mount it read-only on every replica."
                 );
             }
-            Some(Arc::new(signer))
+            Ok(Some(Arc::new(signer)))
         }
         Err(e) => {
             eprintln!("Fatal: repository index signing key error: {e}");
@@ -2609,17 +2926,17 @@ fn build_signer(
                 signing::KeyLoadError::Refused(_) => config::EXIT_CONFIG,
                 signing::KeyLoadError::Io(_) => 1,
             };
-            std::process::exit(code);
+            Err(Exit(code))
         }
     }
 }
 
-fn run_curation_validate(file: &Path) {
+fn run_curation_validate(file: &Path) -> Result<(), Exit> {
     let content = match std::fs::read_to_string(file) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: Cannot read '{}': {}", file.display(), e);
-            std::process::exit(1);
+            return Err(Exit(1));
         }
     };
 
@@ -2630,7 +2947,7 @@ fn run_curation_validate(file: &Path) {
                 "ERROR: Unsupported blocklist version {} (expected 1)",
                 parsed.version
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         println!("OK: Valid blocklist — {} rules", parsed.rules.len());
         for (i, rule) in parsed.rules.iter().enumerate() {
@@ -2643,7 +2960,7 @@ fn run_curation_validate(file: &Path) {
                 rule.reason
             );
         }
-        return;
+        return Ok(());
     }
 
     // Try as allowlist
@@ -2653,7 +2970,7 @@ fn run_curation_validate(file: &Path) {
                 "ERROR: Unsupported allowlist version {} (expected 1)",
                 parsed.version
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         let with_integrity = parsed
             .entries
@@ -2680,7 +2997,7 @@ fn run_curation_validate(file: &Path) {
                 integrity_flag
             );
         }
-        return;
+        return Ok(());
     }
 
     eprintln!(
@@ -2688,7 +3005,7 @@ fn run_curation_validate(file: &Path) {
         file.display()
     );
     eprintln!("  Expected {{ \"version\": 1, \"rules\": [...] }} or {{ \"version\": 1, \"entries\": [...] }}");
-    std::process::exit(1);
+    Err(Exit(1))
 }
 
 /// The parts of a `registry:name@version` curation-explain spec.
@@ -2732,7 +3049,7 @@ fn parse_explain_spec(spec: &str) -> ExplainSpec {
     }
 }
 
-fn run_curation_explain(config: &Config, package_spec: &str) {
+fn run_curation_explain(config: &Config, package_spec: &str) -> Result<(), Exit> {
     let (registry, name, version) = match parse_explain_spec(package_spec) {
         ExplainSpec::Parsed {
             registry,
@@ -2741,7 +3058,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
         } => (registry, name, version),
         ExplainSpec::NoColon => {
             eprintln!("ERROR: Expected format 'registry:name@version' (e.g., 'cargo:serde@1.0.0')");
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         ExplainSpec::UnknownRegistry(registry_str) => {
             eprintln!(
@@ -2753,7 +3070,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
     };
 
@@ -2804,7 +3121,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
         Err(e) => {
             println!("Mode: {}", config.curation.mode);
             println!("Decision: the server refuses this configuration and does not start: {e}");
-            std::process::exit(78);
+            return Err(Exit(78));
         }
     };
 
@@ -2836,6 +3153,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
     if result.audited {
         println!("Mode: AUDIT (would block but logs only)");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2971,46 +3289,42 @@ mod explain_spec_tests {
 /// Initialize tracing subscriber with stdout + optional file output.
 ///
 /// When `NORA_LOG_FILE` is set, logs are duplicated to the specified file path
-/// using a non-blocking writer. The file layer uses the same format and level
-/// filter as stdout. Returns a guard that must be held for the process lifetime
-/// to ensure the non-blocking writer flushes on shutdown.
-fn init_logging(json_format: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// through a writing thread ([`log_file`]). The file layer uses the same format and level
+/// filter as stdout. The returned [`log_file::LogFile`] is how the process ends with its
+/// lines in the file: `main` drains it when it returns or unwinds, and every exit goes through it.
+/// It also returns the set of texts the log layers mask besides URLs ([`log_redact::KnownTexts`]),
+/// filled once the configuration is read.
+fn init_logging(json_format: bool) -> (log_file::LogFile, log_redact::KnownTexts) {
+    let known = log_redact::KnownTexts::default();
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     // Optional file output via NORA_LOG_FILE
-    let file_writer = match std::env::var("NORA_LOG_FILE") {
-        Ok(path) if !path.is_empty() => open_log_file(&path),
-        _ => None,
+    let log_file = match std::env::var("NORA_LOG_FILE") {
+        Ok(path) if !path.is_empty() => open_log_file(&path).unwrap_or_default(),
+        _ => log_file::LogFile::default(),
     };
 
     // Every layer comes from `log_redact::layer`, the one that writes through the redaction:
     // stdout always, `NORA_LOG_FILE` when set, JSON for the server and text for the commands.
-    let (file_layer, guard) = match file_writer {
-        Some((non_blocking, guard)) => {
-            let file_filter =
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-            (
-                Some(log_redact::layer(json_format, non_blocking).with_filter(file_filter)),
-                Some(guard),
-            )
-        }
-        None => (None, None),
-    };
+    let file_layer = log_file.lines().map(|lines| {
+        let file_filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        log_redact::layer(json_format, lines, known.clone()).with_filter(file_filter)
+    });
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(log_redact::layer(json_format, std::io::stdout))
+        .with(log_redact::layer(
+            json_format,
+            std::io::stdout,
+            known.clone(),
+        ))
         .with(file_layer)
         .init();
-    guard
+    (log_file, known)
 }
 
-/// Open a log file for non-blocking writes. Creates parent directories as needed.
-fn open_log_file(
-    path: &str,
-) -> Option<(
-    tracing_appender::non_blocking::NonBlocking,
-    tracing_appender::non_blocking::WorkerGuard,
-)> {
+/// Open a log file for writes through its thread. Creates parent directories as needed.
+fn open_log_file(path: &str) -> Option<log_file::LogFile> {
     let file_path = std::path::Path::new(path);
 
     // Create parent directories if needed
@@ -3038,38 +3352,31 @@ fn open_log_file(
         }
     };
 
-    let (non_blocking, guard) = tracing_appender::non_blocking(file);
     eprintln!("Log file: {path}");
-    Some((non_blocking, guard))
+    Some(log_file::LogFile::new(file))
 }
 
-/// Auth routes behind the auth and general limiters, registry routes behind the upload limiter,
-/// each limiter built for its quota. Returns the quotas the built limiters enforce, read back
-/// from them, for the startup log.
+/// Auth routes behind the auth limiter; registry routes behind the read and the write limiter,
+/// a request spending the bucket of its class ([`rate_limit::request_class`]). Each limiter is
+/// built for its quota ([`rate_limit::LimiterQuotas::routes`]). Returns the quotas the built
+/// limiters enforce, read back from them, for the startup log.
 fn rate_limited_routes<S: Clone + Send + Sync + 'static>(
     auth_routes: Router<S>,
     registry_routes: Router<S>,
     quotas: &rate_limit::LimiterQuotas,
     trusted_proxies: config::TrustedProxies,
-) -> (Router<S>, rate_limit::LimiterQuotas) {
-    let (auth_limiter, auth) = rate_limit::auth_rate_limiter(quotas.auth, trusted_proxies.clone());
-    let (upload_limiter, upload) =
-        rate_limit::upload_rate_limiter(quotas.upload, trusted_proxies.clone());
-    let (general_limiter, general) =
-        rate_limit::general_rate_limiter(quotas.general, trusted_proxies);
+) -> (Router<S>, rate_limit::RouteQuotas) {
+    let routes = quotas.routes();
+    let (auth_limiter, auth) = rate_limit::auth_rate_limiter(routes.auth, trusted_proxies.clone());
+    let (write_limiter, write) =
+        rate_limit::upload_rate_limiter(routes.write, trusted_proxies.clone());
+    let (read_limiter, read) = rate_limit::general_rate_limiter(routes.read, trusted_proxies);
 
-    // Auth routes: auth_limiter (strict 1rps) + general_limiter
-    let auth_routes = auth_routes.layer(auth_limiter).layer(general_limiter);
-    // Registry routes: upload_limiter only (200rps/500burst)
-    // No general_limiter — avoids double-limiting that causes 429
-    // during cache warming (dotnet restore with many packages)
-    let limited_registry = registry_routes.layer(upload_limiter);
+    let auth_routes = auth_routes.layer(auth_limiter);
+    let limited_registry =
+        registry_routes.layer(rate_limit::ReadWriteLimit::new(read_limiter, write_limiter));
 
-    let enforced = rate_limit::LimiterQuotas {
-        auth,
-        upload,
-        general,
-    };
+    let enforced = rate_limit::RouteQuotas { auth, write, read };
     (
         Router::new().merge(auth_routes).merge(limited_registry),
         enforced,
@@ -3081,23 +3388,6 @@ mod rate_limited_routes_tests {
     use super::*;
     use std::net::SocketAddr;
     use tower::ServiceExt;
-
-    async fn statuses(app: &Router, path: &str, count: usize) -> Vec<u16> {
-        let mut out = Vec::new();
-        for _ in 0..count {
-            let mut req = axum::http::Request::builder()
-                .uri(path)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            req.extensions_mut()
-                .insert(axum::extract::ConnectInfo(SocketAddr::from((
-                    [127, 0, 0, 1],
-                    4000,
-                ))));
-            out.push(app.clone().oneshot(req).await.unwrap().status().as_u16());
-        }
-        out
-    }
 
     /// Every registry answer is inert in a browser: what a client or an upstream put in a
     /// registry — HTML, SVG, an XML document with a stylesheet — cannot run script on NORA's
@@ -3149,6 +3439,7 @@ mod rate_limited_routes_tests {
             (RegistryType::Rpm, "/rpm/x/x.html"),
             (RegistryType::Deb, "/deb/x/x.html"),
             (RegistryType::Cpan, "/cpan/modules/03modlist.data.gz"),
+            (RegistryType::Composer, "/composer/packages.json"),
             (RegistryType::HuggingFace, "/hf/api/models/x/y"),
         ];
         let covered: std::collections::HashSet<_> = routes.iter().map(|(rt, _)| *rt).collect();
@@ -3177,22 +3468,46 @@ mod rate_limited_routes_tests {
         assert!(sandboxed(&get));
     }
 
-    // Registry routes are limited by the upload_* settings and only by
-    // them; auth routes by auth_* and general_*. Bursts differ (auth 1, upload 2, general 3), one
-    // request a second, so the first refusal tells which limiter answered.
-    #[tokio::test]
-    async fn registry_routes_use_the_upload_limiter_only() {
+    /// A request from one client, as the routes see it behind `ConnectInfo`.
+    async fn send(app: &Router, method: &str, path: &str) -> axum::response::Response {
+        let mut req = axum::http::Request::builder()
+            .method(axum::http::Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                4000,
+            ))));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn sent(app: &Router, method: &str, path: &str, count: usize) -> Vec<u16> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            out.push(send(app, method, path).await.status().as_u16());
+        }
+        out
+    }
+
+    /// The routes built from these bursts, one request a second each: auth routes at
+    /// `/api/tokens`, registry routes shaped like docker's catch-all and npm's.
+    fn routes_with(auth_burst: u32, upload_burst: u32, general_burst: u32) -> Router {
         let rl = config::RateLimitConfig {
             enabled: true,
             auth_rps: 1,
-            auth_burst: 1,
+            auth_burst,
             upload_rps: 1,
-            upload_burst: 2,
+            upload_burst,
             general_rps: 1,
-            general_burst: 3,
+            general_burst,
         };
-        let auth = Router::new().route("/api/tokens", axum::routing::get(|| async { "ok" }));
-        let registry = Router::new().route("/v2/", axum::routing::get(|| async { "ok" }));
+        let ok = || async { "ok" };
+        let auth = Router::new().route("/api/tokens", axum::routing::get(ok));
+        let registry = Router::new()
+            .route("/v2/{*rest}", axum::routing::any(ok))
+            .route("/npm/{*path}", axum::routing::get(ok).put(ok).post(ok));
         let quotas = rate_limit::limiter_quotas(&rl);
         let (app, enforced) = rate_limited_routes(
             auth,
@@ -3200,45 +3515,87 @@ mod rate_limited_routes_tests {
             &quotas,
             config::TrustedProxies::default_loopback(),
         );
-        assert_eq!(enforced, quotas);
+        assert_eq!(enforced, quotas.routes());
+        app
+    }
+
+    // Reads spend the general_* bucket and writes the upload_* bucket, each its own: a client
+    // that has spent its writes still reads, and one that has spent its reads still writes.
+    #[tokio::test]
+    async fn reads_and_writes_from_one_client_spend_their_own_buckets() {
+        let app = routes_with(1, 2, 3);
+        assert_eq!(sent(&app, "PUT", "/npm/pkg", 3).await, vec![200, 200, 429]);
         assert_eq!(
-            statuses(&app, "/v2/", 4).await,
-            vec![200, 200, 429, 429],
-            "registry"
-        );
-        assert_eq!(
-            statuses(&app, "/api/tokens", 2).await,
-            vec![200, 429],
-            "auth"
+            sent(&app, "GET", "/v2/x/manifests/1", 4).await,
+            vec![200, 200, 200, 429],
+            "reads once the writes are spent"
         );
 
-        // The general limiter stricter than the upload one must not reach registry routes.
-        let rl = config::RateLimitConfig {
-            auth_burst: 2,
-            upload_burst: 3,
-            general_burst: 1,
-            ..rl
-        };
-        let auth = Router::new().route("/api/tokens", axum::routing::get(|| async { "ok" }));
-        let registry = Router::new().route("/v2/", axum::routing::get(|| async { "ok" }));
-        let quotas = rate_limit::limiter_quotas(&rl);
-        let (app, enforced) = rate_limited_routes(
-            auth,
-            registry,
-            &quotas,
-            config::TrustedProxies::default_loopback(),
-        );
-        assert_eq!(enforced, quotas);
+        let app = routes_with(1, 2, 3);
         assert_eq!(
-            statuses(&app, "/v2/", 4).await,
-            vec![200, 200, 200, 429],
-            "registry"
+            sent(&app, "HEAD", "/v2/x/blobs/sha256:00", 3).await,
+            vec![200, 200, 200]
         );
         assert_eq!(
-            statuses(&app, "/api/tokens", 2).await,
-            vec![200, 429],
-            "auth"
+            sent(&app, "GET", "/npm/pkg", 1).await,
+            vec![429],
+            "HEAD reads"
         );
+        assert_eq!(
+            sent(&app, "POST", "/v2/x/blobs/uploads/", 3).await,
+            vec![200, 200, 429],
+            "writes once the reads are spent"
+        );
+    }
+
+    // npm's audit POST reads; a method NORA does not know writes.
+    #[tokio::test]
+    async fn the_npm_audit_post_reads_and_an_unknown_method_writes() {
+        let app = routes_with(1, 1, 2);
+        assert_eq!(sent(&app, "PROPFIND", "/v2/x", 2).await, vec![200, 429]);
+        assert_eq!(
+            sent(&app, "POST", "/npm/-/npm/v1/security/advisories/bulk", 2).await,
+            vec![200, 200],
+            "the audit once the writes are spent"
+        );
+        assert_eq!(
+            sent(&app, "GET", "/npm/pkg", 1).await,
+            vec![429],
+            "audit read"
+        );
+    }
+
+    // Auth routes answer to auth_* alone: general_* is the read setting, not a second auth limit,
+    // and neither registry bucket, both smaller here than the auth burst, reaches them.
+    #[tokio::test]
+    async fn auth_routes_are_limited_by_the_auth_settings_only() {
+        let app = routes_with(3, 1, 1);
+        assert_eq!(
+            sent(&app, "GET", "/api/tokens", 4).await,
+            vec![200, 200, 200, 429]
+        );
+    }
+
+    /// The burst a response announces in `x-ratelimit-limit`.
+    async fn announced(app: &Router, method: &str, path: &str) -> u32 {
+        send(app, method, path).await.headers()["x-ratelimit-limit"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    // A read announces the read burst and a write the write burst (#1205: GENERAL_BURST=2000
+    // with the upload default 500 announced 500 on a cargo download). Until 1.5 a general_*
+    // setting below upload_* (the helm chart's 100/200 against 200/500) reads at upload_*.
+    #[tokio::test]
+    async fn a_read_announces_the_read_burst_and_a_write_the_write_burst() {
+        let app = routes_with(1, 500, 2000);
+        assert_eq!(announced(&app, "GET", "/v2/x/manifests/1").await, 2000);
+        assert_eq!(announced(&app, "PUT", "/npm/pkg").await, 500);
+        let app = routes_with(1, 500, 200);
+        assert_eq!(announced(&app, "GET", "/v2/x/manifests/1").await, 500);
+        assert_eq!(announced(&app, "PUT", "/npm/pkg").await, 500);
     }
 
     // Whatever the rates, the routes are built with the quotas they are given, each from its
@@ -3266,13 +3623,34 @@ mod rate_limited_routes_tests {
                 &quotas,
                 config::TrustedProxies::default_loopback(),
             );
-            assert_eq!(enforced, quotas, "{auth} {upload} {general}");
+            assert_eq!(enforced, quotas.routes(), "{auth} {upload} {general}");
         }
     }
 }
 
-async fn run_server(mut config: Config, storage: Storage) {
+async fn run_server(
+    mut config: Config,
+    storage: Storage,
+    exit_hook: supervise::ExitHook,
+    open_files: process_limits::Outcome,
+) -> Result<(), Exit> {
     let start_time = Instant::now();
+
+    // The local store directory exists from the start on: a listing takes a missing one for a
+    // fault, not for an empty store. One that cannot be made, or is not a directory once
+    // made (a file, a dangling link), stops the server here with its path. A directory made
+    // here is made durably — its name and the names of those made above it are fsync'd — so
+    // nothing acknowledged under it is lost with the store's own name in a power loss.
+    if config.storage.mode == StorageMode::Local {
+        if let Err(e) = storage::create_store_dir(std::path::Path::new(&config.storage.path)) {
+            error!(path = %config.storage.path, error = %e, "the storage directory cannot be created; not starting");
+            return Err(Exit(1));
+        }
+        if let Err(e) = storage.require_present().await {
+            error!(error = %e.operator_detail(), "the storage directory is not usable; not starting");
+            return Err(Exit(1));
+        }
+    }
 
     // Log rate limiting configuration
     info!(
@@ -3346,7 +3724,7 @@ async fn run_server(mut config: Config, storage: Storage) {
                  persisted. Set NORA_AUTH_TOKEN_STORAGE to a writable absolute path (e.g. \
                  /var/lib/nora/tokens, inside the service's ReadWritePaths)."
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         info!(path = %config.auth.token_storage, "Token storage initialized");
         Some(TokenStore::with_cache_ttl(
@@ -3357,21 +3735,57 @@ async fn run_server(mut config: Config, storage: Storage) {
         None
     };
 
+    // The Docker token service under anonymous pull (#1226): its key lives beside the API
+    // tokens, so replicas sharing token_storage share it. Fail fast like the token store: a
+    // key that cannot be read or created leaves authenticated push without a token.
+    let docker_tokens = if config.auth.enabled && config.auth.docker_anon_pull {
+        match auth::docker_token::DockerTokens::load_or_create(Path::new(
+            &config.auth.token_storage,
+        )) {
+            Ok(tokens) => Some(Arc::new(tokens)),
+            Err(e) => {
+                error!(
+                    path = %config.auth.token_storage,
+                    error = %e,
+                    "Cannot read or create the Docker token key in token storage — \
+                     auth.docker_anon_pull needs it for authenticated push"
+                );
+                return Err(Exit(1));
+            }
+        }
+    } else {
+        None
+    };
+
     let storage_path = config.storage.path.clone();
     let rate_limit_enabled = config.rate_limit.enabled;
 
     // Warn about plaintext credentials in config.toml
     config.warn_plaintext_credentials();
 
-    let http_client = build_http_client(
-        &config.tls,
-        None,
-        false,
-        reqwest::redirect::Policy::default(),
-    );
-    let http_client_no_redirect = build_no_redirect_client(&config.tls);
-    let http_client_same_origin = build_same_origin_client(&config.tls);
     log_outbound_proxy();
+    match config.server.upstream_connect_timeout {
+        0 => info!("Upstream connect timeout: none, an attempt ends at the request timeout"),
+        secs => info!(seconds = secs, "Upstream connect timeout"),
+    }
+    // Built before NuGet discovery writes into the configuration: what discovery finds is not
+    // the operator's.
+    let clients = match upstream_client::upstream_clients(
+        &config,
+        upstream_client::ProxySource::Env,
+        &[],
+        |redirect| serve_upstream_builder(&config, redirect),
+    ) {
+        Ok(clients) => clients,
+        Err(e) => {
+            error!(error = %e, "Cannot start with this configuration");
+            eprintln!("nora: {e}");
+            return Err(Exit(config::EXIT_CONFIG));
+        }
+    };
+    let http_client = clients.follow;
+    let http_client_no_redirect = clients.no_redirect;
+    let http_client_same_origin = clients.same_origin;
 
     // Initialize Docker auth with shared HTTP client (includes custom CA certs)
     let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
@@ -3391,7 +3805,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         Err(e) => {
             error!(error = %e, "Cannot start in enforce mode");
             eprintln!("nora: cannot start in enforce mode: {e}");
-            std::process::exit(config::EXIT_CONFIG);
+            return Err(Exit(config::EXIT_CONFIG));
         }
     };
     if curation_engine.is_active() {
@@ -3441,8 +3855,12 @@ async fn run_server(mut config: Config, storage: Storage) {
     // the enabled registries (matching the dashboard body). Set once, immutable.
     ui::components::set_enabled_registries(enabled_registries.clone());
 
+    // NuGet push stays on only over a store whose conditional create holds (#1210).
+    registry::nuget::settle_push(&mut config, &storage).await;
+    let nuget_push_slots = config.nuget.push_limits.slots;
+
     // Registry routes — only merge enabled registries
-    let registry_routes = registry_routes(&enabled_registries);
+    let registry_routes = registry_routes(&enabled_registries, config.nuget.push);
 
     // Routes WITHOUT rate limiting (health, metrics, UI)
     let public_routes = Router::new()
@@ -3457,10 +3875,22 @@ async fn run_server(mut config: Config, storage: Storage) {
     };
 
     let app_routes = if rate_limit_enabled {
+        let quotas = rate_limit::limiter_quotas(&config.rate_limit);
+        if quotas.read_borrows_upload() {
+            warn!(
+                general_rps = config.rate_limit.general_rps,
+                general_burst = config.rate_limit.general_burst,
+                upload_rps = config.rate_limit.upload_rps,
+                upload_burst = config.rate_limit.upload_burst,
+                "Registry reads are limited by general_*, which is below upload_*: until 1.5 \
+                 reads use the larger of the two; from 1.5 general_* alone, so set \
+                 NORA_RATE_LIMIT_GENERAL_RPS/BURST to what reads need"
+            );
+        }
         let (routes, enforced) = rate_limited_routes(
             auth::token_routes(),
             registry_routes,
-            &rate_limit::limiter_quotas(&config.rate_limit),
+            &quotas,
             config.auth.trusted_proxies.clone(),
         );
         // What the built limiters enforce, read back from them: any narrowing between the
@@ -3468,10 +3898,10 @@ async fn run_server(mut config: Config, storage: Storage) {
         info!(
             auth_rps = enforced.auth.per_second(),
             auth_burst = enforced.auth.burst,
-            upload_rps = enforced.upload.per_second(),
-            upload_burst = enforced.upload.burst,
-            general_rps = enforced.general.per_second(),
-            general_burst = enforced.general.burst,
+            write_rps = enforced.write.per_second(),
+            write_burst = enforced.write.burst,
+            read_rps = enforced.read.per_second(),
+            read_burst = enforced.read.burst,
             "Rate limits enforced"
         );
         routes
@@ -3513,6 +3943,7 @@ async fn run_server(mut config: Config, storage: Storage) {
     let reloadable = Arc::new(ArcSwap::from_pointee(ReloadableConfig {
         curation_engine,
         bypass_token,
+        loaded_at: crate::datetime::now_unix(),
     }));
 
     let leak_finders = Arc::new(ArcSwap::from_pointee(metrics::LeakFinders::new(
@@ -3523,7 +3954,7 @@ async fn run_server(mut config: Config, storage: Storage) {
     // Cancellation token for graceful shutdown of background tasks (#306). Created
     // before AppState so on-demand handlers (admin reindex warm-up) can observe it.
     let cancel_token = tokio_util::sync::CancellationToken::new();
-    let signer = build_signer(&config, &enabled_registries);
+    let signer = build_signer(&config, &enabled_registries)?;
 
     let ui_events = Arc::new(ui::UiEventBus::new());
     let (tasks, maintenance) = supervision(&config.server);
@@ -3537,8 +3968,9 @@ async fn run_server(mut config: Config, storage: Storage) {
         tokens,
         metrics: Arc::new(DashboardMetrics::new()),
         activity: Arc::new(ActivityLog::new(50)),
-        audit: Arc::new(AuditLog::new(&storage_path, audit_mode)),
+        audit: Arc::new(AuditLog::new(&storage_path, audit_mode, exit_hook)),
         docker_auth: Arc::new(docker_auth),
+        docker_tokens,
         repo_index: Arc::new(RepoIndex::new()),
         ui_events,
         http_client,
@@ -3553,6 +3985,9 @@ async fn run_server(mut config: Config, storage: Storage) {
         circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerRegistry::new(cb_config)),
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
+        package_fills: proxy_coalesce::InflightMap::new(),
+        manifest_flights: proxy_coalesce::InflightMap::new(),
+        manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
         signer,
         leak_finders,
@@ -3560,6 +3995,8 @@ async fn run_server(mut config: Config, storage: Storage) {
         pull_stats: Arc::new(registry::docker::PullStatsAccumulator::default()),
         tasks,
         maintenance,
+        cache_writes: cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -3624,10 +4061,12 @@ async fn run_server(mut config: Config, storage: Storage) {
                         &audit,
                     )
                     .await;
-                    info!(
-                        "Retention scheduler: done in {:.1}s — {} versions, {} keys, {} bytes freed",
-                        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
-                    );
+                    let (complete, line) = retention_done_line(&result);
+                    if complete {
+                        info!("{line}");
+                    } else {
+                        warn!("{line}");
+                    }
                 }
                 .boxed()
             }),
@@ -3667,7 +4106,12 @@ async fn run_server(mut config: Config, storage: Storage) {
                         proxy_cache_max_bytes,
                     )
                     .await;
-                    info!("{}", gc_done_line(&result, dry_run));
+                    let line = gc_done_line(&result, dry_run);
+                    if result.incomplete() || !result.uncounted.is_empty() {
+                        warn!("{line}");
+                    } else {
+                        info!("{line}");
+                    }
                 }
                 .boxed()
             }),
@@ -3776,10 +4220,12 @@ async fn run_server(mut config: Config, storage: Storage) {
         registry::docker::cleanup_upload_temp_dir(&state.config.storage.path);
         registry::docker::cleanup_proxy_temp_dir(&state.config.storage.path);
     }
-    // ...and streamed raw uploads a crash cut off mid-request.
-    if state.config.raw.enabled {
-        registry::raw::cleanup_upload_temp_dir(&state.config.storage.path);
+    // ...and streamed raw uploads and rpm and deb upstream downloads a crash cut off.
+    if state.config.raw.enabled || state.config.rpm.enabled || state.config.deb.enabled {
+        registry::cleanup_stream_temp_dir(&state.config.storage.path);
     }
+    // ...and NuGet pushes spooled when a crash or a lost commit ended them.
+    registry::nuget::cleanup_push_temp_dir(&state.config.storage.path);
     // ...and Hugging Face cache fills a crash cut off mid-file.
     if state.config.hf.enabled {
         registry::hf::cleanup_fill_temp_dir(&state.config.storage.path);
@@ -3876,6 +4322,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         max_connections = state.config.server.max_connections,
         "Connection limits"
     );
+    process_limits::log_outcome(&open_files, state.config.server.max_connections);
     match serve_with_drain(listener, app, shutdown_signal(), drain, limits)
         .await
         .expect("Server error")
@@ -3887,23 +4334,19 @@ async fn run_server(mut config: Config, storage: Storage) {
         ),
     }
 
-    // Signal background schedulers to stop and wait for them (#306)
+    // Signal background schedulers to stop, and wait for them and for the cache writes still
+    // running after their response, together and within the same 10 s the schedulers always
+    // had (#306): the documented stop budget (drain + 10 s) does not grow.
     cancel_token.cancel();
-    if !scheduler_handles.is_empty() {
-        info!("Waiting for background schedulers to finish (10s timeout)...");
-        let join_all = futures::future::join_all(scheduler_handles);
-        // CANCEL-SAFETY: timeout wraps join_all of scheduler handles. On timeout,
-        // the JoinHandles are dropped which cancels the spawned tasks — this is
-        // intentional since we're shutting down and don't need their results.
-        if tokio::time::timeout(std::time::Duration::from_secs(10), join_all)
-            .await
-            .is_err()
-        {
-            warn!("Background schedulers did not finish within 10s, proceeding with shutdown");
-        }
-    }
+    finish_background_work(
+        scheduler_handles,
+        &state.cache_writes,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
 
-    // Drain audit log — AFTER schedulers finish so their final entries are captured (#543)
+    // Drain audit log — AFTER schedulers and cache writes finish so their final entries are
+    // captured (#543)
     state.audit.shutdown().await;
 
     // Flush token last_used timestamps to disk
@@ -3915,6 +4358,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         uptime_seconds = state.start_time.elapsed().as_secs(),
         "Nora shutdown complete"
     );
+    Ok(())
 }
 
 /// Cadence of the maintenance loop.
@@ -4087,8 +4531,125 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             // survive on disk until the next boot. Age-guarded by SESSION_TTL,
             // so in-progress uploads are never reaped.
             registry::docker::cleanup_upload_temp_dir(&storage_path);
-            registry::raw::cleanup_upload_temp_dir(&storage_path);
+            registry::cleanup_stream_temp_dir(&storage_path);
+            registry::nuget::cleanup_push_temp_dir(&storage_path);
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cache_write_stop_tests {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, send, slow_write_storage,
+    };
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The first write takes this long, each later one this much longer: far longer than
+    /// answering, all of them together far shorter than the stop's ceiling.
+    const WRITE: Duration = Duration::from_millis(300);
+
+    /// The stop as `main` runs it after the connections drained: no schedulers here.
+    async fn stop(state: &crate::AppState) {
+        super::finish_background_work(Vec::new(), &state.cache_writes, Duration::from_secs(10))
+            .await;
+    }
+
+    /// An npm tarball answered right before a graceful stop is in storage after it: the stop
+    /// waits for the write that runs after the response, so a restart without the upstream
+    /// still serves it.
+    #[tokio::test]
+    async fn an_npm_tarball_answered_before_a_stop_is_kept() {
+        let upstream = MockServer::start().await;
+        let packument = serde_json::json!({
+            "name": "testpkg",
+            "versions": { "1.0.0": { "dist": {
+                "tarball": format!("{}/testpkg/-/testpkg-1.0.0.tgz", upstream.uri())
+            } } },
+            "time": { "1.0.0": "2020-01-15T10:30:00.000Z" }
+        });
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument.to_string()))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg/-/testpkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TGZ-BYTES".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |c| {
+            c.npm.proxy = Some(uri)
+        });
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"TGZ-BYTES");
+        stop(&ctx.state).await;
+
+        let kept = ctx
+            .state
+            .storage
+            .get("npm/testpkg/tarballs/testpkg-1.0.0.tgz")
+            .await;
+        assert_eq!(kept.unwrap().as_ref(), b"TGZ-BYTES");
+    }
+
+    /// Both ways a handler caches through the state are waited for: `spawn_cache` and its
+    /// immutable form, which most formats use for their artifacts.
+    #[tokio::test]
+    async fn both_cache_helpers_are_waited_for() {
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |_| {});
+        ctx.state
+            .spawn_cache("raw", "raw/a".into(), super::Bytes::from_static(b"a"));
+        ctx.state
+            .spawn_cache_immutable("raw", "raw/b".into(), super::Bytes::from_static(b"b"));
+        stop(&ctx.state).await;
+        assert_eq!(ctx.state.storage.get("raw/a").await.unwrap().as_ref(), b"a");
+        assert_eq!(ctx.state.storage.get("raw/b").await.unwrap().as_ref(), b"b");
+    }
+
+    /// The same for an artifact cached through `spawn_cache` (Maven).
+    #[tokio::test]
+    async fn a_maven_artifact_answered_before_a_stop_is_kept() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/com/example/lib/1.0/lib-1.0.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"JAR-BYTES".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |c| {
+            c.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(uri)]
+        });
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0/lib-1.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"JAR-BYTES");
+        stop(&ctx.state).await;
+
+        let kept = ctx
+            .state
+            .storage
+            .get("maven/com/example/lib/1.0/lib-1.0.jar")
+            .await;
+        assert_eq!(kept.unwrap().as_ref(), b"JAR-BYTES");
     }
 }
 
@@ -5130,9 +5691,19 @@ impl HeldQuarantine {
 fn reload_curation(
     slot: &ArcSwap<ReloadableConfig>,
     held: &HeldQuarantine,
+    hosted_ids: &[String],
     path: Option<String>,
 ) -> Result<(), String> {
     let config = Config::try_load_from(path)?;
+    // `nuget.hosted_ids` is read at startup only (#1210): a reload that finds it changed says so,
+    // or an operator could take a newly listed id for protected.
+    if config.nuget.hosted_ids != hosted_ids {
+        warn!(
+            running = ?hosted_ids,
+            in_file = ?config.nuget.hosted_ids,
+            "nuget.hosted_ids changed in the configuration; a reload does not apply it, a restart does"
+        );
+    }
 
     // Fail-closed: `build_curation_engine` returns Err in enforce mode if any
     // filter no longer parses, so a broken allowlist surfaces here and the
@@ -5141,9 +5712,13 @@ fn reload_curation(
     let engine = build_curation_engine(&config)?;
     let unreloaded = held.unapplied(&config.curation);
 
+    // Strictly later than the configuration it replaces, even within the same second: a
+    // client's copy dated by the old one is then never current.
+    let loaded_at = crate::datetime::now_unix().max(slot.load().loaded_at + 1);
     slot.store(Arc::new(ReloadableConfig {
         curation_engine: engine,
         bypass_token: config.curation.bypass_token,
+        loaded_at,
     }));
 
     if !unreloaded.is_empty() {
@@ -5204,6 +5779,7 @@ fn apply_reloadable_config(effective: &mut Config, loaded: &Config) {
     copy_section!(rpm);
     copy_section!(deb);
     copy_section!(cpan);
+    copy_section!(composer);
     copy_section!(hf);
 
     // `import_embedded` is read once, at start, when the embedded registry files are
@@ -5315,10 +5891,14 @@ pub fn reload_config(
 
     if !dry_run {
         let leak_finders = metrics::LeakFinders::new(effective.upstream_hostnames());
+        // Strictly later than the configuration it replaces, even within the same second: a
+        // client's copy dated by the old one is then never current.
+        let loaded_at = crate::datetime::now_unix().max(state.reloadable.load().loaded_at + 1);
         state.config.replace(effective);
         state.reloadable.store(Arc::new(ReloadableConfig {
             curation_engine: engine,
             bypass_token: loaded.curation.bypass_token,
+            loaded_at,
         }));
         state.leak_finders.store(Arc::new(leak_finders));
     }
@@ -5409,12 +5989,18 @@ fn build_curation_engine(config: &Config) -> Result<curation::CurationEngine, St
 
 /// The routes of the enabled registries — one assembly for the server and the tests, so a test
 /// reaches every route a client does (the NuGet aliases included).
-fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
+/// `nuget_push`: whether NuGet push is on, as [`registry::nuget::settle_push`] left it.
+fn registry_routes(enabled: &HashSet<RegistryType>, nuget_push: bool) -> Router<AppState> {
     let mut registry_routes = Router::new();
     for reg in enabled {
         match reg {
+            // The Docker token service rides with the registry routes, under their read and
+            // write quotas, not the auth quota: clients ask it for a token on nearly every
+            // repository operation (#1226), as a Basic request on /v2 is checked under them too.
             RegistryType::Docker => {
-                registry_routes = registry_routes.merge(registry::docker_routes())
+                registry_routes = registry_routes
+                    .merge(registry::docker_routes())
+                    .merge(auth::docker_token::routes())
             }
             RegistryType::Maven => {
                 registry_routes = registry_routes.merge(registry::maven_routes())
@@ -5436,7 +6022,10 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
             RegistryType::Nuget => {
                 registry_routes = registry_routes
                     .merge(registry::nuget_routes())
-                    .merge(registry::nuget_alias_routes())
+                    .merge(registry::nuget_alias_routes());
+                if nuget_push {
+                    registry_routes = registry_routes.merge(registry::nuget_push_routes());
+                }
             }
             RegistryType::PubDart => {
                 registry_routes = registry_routes.merge(registry::pub_dart_routes())
@@ -5447,6 +6036,9 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
             RegistryType::Rpm => registry_routes = registry_routes.merge(registry::rpm_routes()),
             RegistryType::Deb => registry_routes = registry_routes.merge(registry::deb_routes()),
             RegistryType::Cpan => registry_routes = registry_routes.merge(registry::cpan_routes()),
+            RegistryType::Composer => {
+                registry_routes = registry_routes.merge(registry::composer_routes())
+            }
             RegistryType::HuggingFace => {
                 tracing::info!(
                     "Hugging Face proxy enabled: public models only (datasets answer 501), \
@@ -5460,37 +6052,181 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
     // HTML, SVG, an XML document with a stylesheet — a browser runs no script from it, on any
     // format and any type the format serves it as. Package clients ignore the header; the
     // UI's own pages are not under these routes.
+    let registry_routes =
+        registry_routes.layer(axum::middleware::from_fn(upstream_client::refusal_latch));
     registry_routes.layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     ))
 }
 
-/// Print note about registries that have data but no retention rules configured.
-async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionRule]) {
-    let covered: HashSet<&str> = rules.iter().map(|r| r.registry.as_str()).collect();
-    if covered.contains("*") {
-        return;
+/// The warning a deleting maintenance command prints before it runs (#988), or `None` when
+/// no server is running on the storage. The command takes its own, empty publish-lock map,
+/// so its deletions are not serialized with a server's publishes: a publish racing a
+/// deletion of the same artifact can lose files. `Unknown` warns too: a server the command
+/// cannot see is as much of a risk as one it can. A warning, not a refusal: a stale answer
+/// costs one line on stderr.
+fn live_server_warning(
+    command: &str,
+    schedule: &str,
+    presence: storage::ServerPresence,
+) -> Option<String> {
+    let safely = format!(
+        "Run it while the server is stopped, or leave it to the server's schedule ({schedule})."
+    );
+    match presence {
+        storage::ServerPresence::NotRunning => None,
+        storage::ServerPresence::Running => Some(format!(
+            "warning: a NORA server is running on this storage; the deletions of `nora {command}` \
+             are not serialized with the server's publishes. {safely}"
+        )),
+        storage::ServerPresence::Unknown => Some(format!(
+            "warning: `nora {command}` cannot tell whether a NORA server is running on this \
+             storage; if one is, its deletions are not serialized with the server's publishes. \
+             {safely}"
+        )),
     }
-    let all_registries = RegistryType::all()
-        .iter()
-        .map(|r| r.as_str())
-        .collect::<Vec<_>>();
-    let mut uncovered = Vec::new();
-    for name in &all_registries {
-        if !covered.contains(name) {
-            let count = storage
-                .list(&format!("{}/", name))
-                .await
-                .unwrap_or_default()
-                .len();
-            if count > 0 {
-                uncovered.push(format!("{} ({} files)", name, count));
-            }
+}
+
+/// Print [`live_server_warning`] to stderr, in one line.
+async fn warn_if_server_running(storage: &Storage, command: &str, schedule: &str) {
+    if let Some(warning) = live_server_warning(command, schedule, storage.server_presence().await) {
+        eprintln!("{warning}");
+    }
+}
+
+#[cfg(test)]
+mod live_server_warning_tests {
+    use super::live_server_warning;
+    use crate::storage::ServerPresence;
+
+    /// #988: no server, no warning; a running server and one the command cannot see both
+    /// warn in one line that names the command and the server's schedule.
+    #[test]
+    fn warns_in_one_line_unless_no_server_runs() {
+        assert_eq!(
+            live_server_warning(
+                "gc --apply",
+                "[gc] enabled = true",
+                ServerPresence::NotRunning
+            ),
+            None
+        );
+        for presence in [ServerPresence::Running, ServerPresence::Unknown] {
+            let warning = live_server_warning("gc --apply", "[gc] enabled = true", presence)
+                .unwrap_or_else(|| panic!("{presence:?}: no warning"));
+            assert!(!warning.contains('\n'), "{warning}");
+            assert!(warning.contains("`nora gc --apply`"), "{warning}");
+            assert!(warning.contains("[gc] enabled = true"), "{warning}");
+            assert!(warning.contains("server is stopped"), "{warning}");
         }
     }
-    if !uncovered.is_empty() {
-        println!("\nNote: No retention rules for: {}", uncovered.join(", "));
+}
+
+/// Print the note about enabled registries no retention rule covers.
+fn print_retention_coverage(config: &Config) {
+    if let Some(note) =
+        retention_coverage_note(&config.enabled_registries(), &config.retention.rules)
+    {
+        println!("\n{note}");
+    }
+}
+
+/// The enabled registries no retention rule names, from the config alone: the note reads nothing
+/// from the store, so a registry without a rule is not listed for it (nor delays or fails the
+/// command) — retention lists only the registries a rule can cover.
+fn retention_coverage_note(
+    enabled: &HashSet<RegistryType>,
+    rules: &[config::RetentionRule],
+) -> Option<String> {
+    let covered: HashSet<&str> = rules.iter().map(|r| r.registry.as_str()).collect();
+    if covered.contains("*") {
+        return None;
+    }
+    let uncovered: Vec<&str> = RegistryType::all()
+        .iter()
+        .filter(|r| enabled.contains(r) && !covered.contains(r.as_str()))
+        .map(|r| r.as_str())
+        .collect();
+    (!uncovered.is_empty()).then(|| {
+        format!(
+            "Note: No retention rules for these enabled registries: {}",
+            uncovered.join(", ")
+        )
+    })
+}
+
+/// A task the process cannot run without (the audit writer) ends it at once, with 70, and with
+/// its last line in `NORA_LOG_FILE`, even while the main task is stuck inside a poll: a
+/// synchronous call on a store that does not answer. The child process below is this test binary
+/// run again on one test, so the exit ends it and not the test runner.
+#[cfg(test)]
+mod audit_exit_tests {
+    use std::time::{Duration, Instant};
+
+    /// Set in the child process only.
+    const CHILD: &str = "NORA_TEST_AUDIT_EXIT_CHILD";
+    const LAST_LINE: &str = "a task the server cannot run without died, exiting";
+
+    /// The child: logging as `main` sets it up, the audit writer's exit hook as `main` hands it
+    /// out, a panic in the writer, and a main thread blocked in a synchronous call meanwhile.
+    #[test]
+    #[ignore = "the child process of audit_exit_is_immediate_while_main_is_blocked"]
+    fn audit_exit_child() {
+        let _lock = crate::test_env::env_lock();
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let (log_file, _) = crate::init_logging(false);
+        let exit = log_file.exit_hook();
+        std::thread::spawn(move || {
+            crate::supervise::blocking("audit", &exit, || panic!("a bug in the audit writer"));
+        });
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(3);
+    }
+
+    #[test]
+    fn audit_exit_is_immediate_while_main_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("nora-file.log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audit_exit_tests::audit_exit_child",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("NORA_LOG_FILE", &log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let file = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            status.and_then(|s| s.code()),
+            Some(crate::supervise::EXIT_TASK_PANICKED),
+            "the process did not end with 70 within 20 s of the audit writer's panic"
+        );
+        assert!(
+            file.contains(LAST_LINE),
+            "NORA_LOG_FILE has no {LAST_LINE:?}: {file:?}"
+        );
     }
 }
 
@@ -5874,6 +6610,7 @@ mod curation_reload_tests {
         let slot = arc_swap::ArcSwap::from_pointee(super::ReloadableConfig {
             curation_engine: build_curation_engine(&enforce()).unwrap(),
             bypass_token: None,
+            loaded_at: 0,
         });
         let reads = |slot: &arc_swap::ArcSwap<super::ReloadableConfig>| {
             RegistryType::all()
@@ -5916,7 +6653,7 @@ mod curation_reload_tests {
             ),
         ] {
             std::fs::write(&path, text).unwrap();
-            let reloaded = super::reload_curation(&slot, &held, file.clone());
+            let reloaded = super::reload_curation(&slot, &held, &[], file.clone());
             assert_eq!(reloaded.is_ok(), loads, "{why}: {reloaded:?}");
             assert_eq!(reads(&slot), want, "{why}");
         }
@@ -6133,7 +6870,11 @@ mod cleanup_pass_tests {
         let index = RepoIndex::new();
         let before = counted(&index, &storage, "go").await;
         assert!(before >= 3, "{before}");
-        let audit = AuditLog::new(dir.path().to_str().unwrap(), audit::AuditMode::Off);
+        let audit = AuditLog::new(
+            dir.path().to_str().unwrap(),
+            audit::AuditMode::Off,
+            supervise::recorded_exit(),
+        );
         let result = retention_pass(&storage, &locks(), &index, None, &rules, false, &audit).await;
         assert_eq!(result.planned, 2);
         let after = counted(&index, &storage, "go").await;
@@ -6171,7 +6912,11 @@ mod cleanup_pass_tests {
         dry_run: bool,
         audit_dir: &Path,
     ) -> Vec<String> {
-        let audit = AuditLog::new(audit_dir.to_str().unwrap(), audit::AuditMode::File);
+        let audit = AuditLog::new(
+            audit_dir.to_str().unwrap(),
+            audit::AuditMode::File,
+            supervise::recorded_exit(),
+        );
         let result = retention_pass(
             storage,
             &locks(),
@@ -6258,7 +7003,10 @@ mod cleanup_pass_tests {
                 total_bytes: 9_000,
                 evicted_files: 5,
                 bytes_freed: 4_096,
+                skipped: None,
             },
+            phases: Vec::new(),
+            uncounted: Vec::new(),
         };
         let line = gc_done_line(&result, false);
         assert!(
@@ -6280,6 +7028,222 @@ mod cleanup_pass_tests {
         assert!(
             !dry.contains("deleted") && !dry.contains("bytes freed"),
             "{dry}"
+        );
+    }
+
+    /// The scheduler says whether a pass checked everything: a skipped phase makes it
+    /// "incomplete", names the phase and why; a report prefix it could not count is named.
+    #[test]
+    fn the_gc_done_line_says_incomplete_and_names_skipped_phases() {
+        let mut result = gc::GcResult {
+            total_candidates: 0,
+            orphaned: 0,
+            deleted: 0,
+            bytes_freed: 0,
+            orphan_keys: Vec::new(),
+            duration_secs: 0.1,
+            uncovered: Vec::new(),
+            metadata_phantoms_removed: 0,
+            skipped_recent: 0,
+            stat_failures: 0,
+            docker_mark_failed: false,
+            proxy_cache_eviction: gc::ProxyCacheEviction::default(),
+            phases: vec![gc::PhaseOutcome {
+                phase: "proxy-cache",
+                skipped: Some(gc::PhaseSkip::Disabled),
+            }],
+            uncounted: Vec::new(),
+        };
+        let clean = gc_done_line(&result, false);
+        assert!(clean.starts_with("GC scheduler: complete in"), "{clean}");
+        assert!(!clean.contains("other phases"), "{clean}");
+        assert!(!clean.contains("skipped:"), "{clean}");
+
+        result.phases.push(gc::PhaseOutcome {
+            phase: "cargo",
+            skipped: Some(gc::PhaseSkip::Listing {
+                prefix: "cargo/".to_string(),
+                detail: "the store directory cargo/index could not be read".to_string(),
+            }),
+        });
+        result.uncounted.push("raw/".to_string());
+        for dry_run in [false, true] {
+            let line = gc_done_line(&result, dry_run);
+            assert!(line.contains("incomplete in"), "{line}");
+            assert!(
+                line.contains("skipping a phase does not undo what the other phases changed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("skipped: cargo (listing cargo/ failed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("not counted (listing failed): raw/"),
+                "{line}"
+            );
+        }
+    }
+
+    /// A registry skipped by a late recheck, after a version of it was deleted: the summary does
+    /// not say nothing of it was planned or deleted, only that nothing more was from the failure.
+    #[test]
+    fn a_registry_skipped_after_a_deletion_is_not_reported_untouched() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: vec![retention::Skipped::Registry(
+                registry_type::RegistryType::Maven,
+                retention::ListingFailed {
+                    prefix: "maven/g/a/2.0/".to_string(),
+                    detail: "the store directory maven/g/a/2.0 could not be read".to_string(),
+                },
+            )],
+            failures: Vec::new(),
+        };
+        let lines = retention_skipped_lines(&result).join("\n");
+        assert!(!lines.contains("nothing of them planned"), "{lines}");
+        assert!(lines.contains("from the failure on"), "{lines}");
+    }
+
+    /// The retention scheduler's line and the CLI's lines name both kinds of skip: a registry a
+    /// listing of which failed, with why, and the versions of unknown age, by rule. A clean pass
+    /// says complete, and the CLI prints both counts at zero.
+    #[test]
+    fn retention_lines_name_both_kinds_of_skip() {
+        let mut result = retention::RetentionResult {
+            planned: 2,
+            deleted_keys: 3,
+            bytes_freed: 40,
+            duration_secs: 0.5,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+            failures: Vec::new(),
+        };
+        let (complete, clean) = retention_done_line(&result);
+        assert!(complete, "{clean}");
+        assert!(
+            clean.starts_with("Retention scheduler: complete in"),
+            "{clean}"
+        );
+        assert!(!clean.contains("skipped"), "{clean}");
+        let lines = retention_skipped_lines(&result);
+        assert!(
+            lines.iter().any(|l| l.contains("Registries skipped: 0")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Versions skipped:   0")),
+            "{lines:?}"
+        );
+
+        result.skipped = vec![
+            retention::Skipped::Registry(
+                registry_type::RegistryType::Go,
+                retention::ListingFailed {
+                    prefix: "go/".to_string(),
+                    detail: "the store directory go/m could not be read".to_string(),
+                },
+            ),
+            retention::Skipped::Version(retention::SkippedVersion {
+                group: "docker:app".to_string(),
+                version: "v1".to_string(),
+                rule: "docker".to_string(),
+            }),
+        ];
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        assert!(
+            line.starts_with("Retention scheduler: incomplete in"),
+            "{line}"
+        );
+        assert!(line.contains("go (listing go/ failed"), "{line}");
+        assert!(line.contains("1 versions (age unknown"), "{line}");
+        let lines = retention_skipped_lines(&result).join("\n");
+        for says in [
+            "Registries skipped: 1",
+            "Versions skipped:   1",
+            "registry `go`",
+            "listing go/ failed",
+            "rule `docker`",
+            "docker:app v1",
+        ] {
+            assert!(lines.contains(says), "lacks {says:?}:\n{lines}");
+        }
+    }
+
+    #[test]
+    fn failures_reach_the_scheduler_line_and_the_audit_detail() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+            failures: vec![
+                retention::Failure {
+                    registry: RegistryType::Raw,
+                    step: retention::FailedStep::Delete {
+                        name: "tree".to_string(),
+                        version: "v1".to_string(),
+                        key: "raw/tree/v1/a.txt".to_string(),
+                    },
+                    error: "connection reset".to_string(),
+                },
+                retention::Failure {
+                    registry: RegistryType::Rpm,
+                    step: retention::FailedStep::Rebuild {
+                        repo: "prod".to_string(),
+                    },
+                    error: "write repomd.xml: connection reset".to_string(),
+                },
+            ],
+        };
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        for says in [
+            "delete of raw:tree v1 at raw/tree/v1/a.txt: connection reset",
+            "index rebuild of rpm/prod (run -/reindex): write repomd.xml: connection reset",
+        ] {
+            assert!(line.contains(says), "lacks {says:?}: {line}");
+        }
+        assert!(!line.contains("skipped"), "{line}");
+        assert_eq!(
+            retention_applied_detail(&result),
+            "keys=2 bytes_freed=10 duration=0.1s delete_failed=raw:tree@v1 rebuild_failed=rpm/prod"
+        );
+    }
+
+    /// The coverage note names the enabled registries no rule names, from the config: none
+    /// that is disabled, none a rule names, and nothing when a `*` rule covers them all.
+    #[test]
+    fn the_retention_coverage_note_names_enabled_registries_without_a_rule() {
+        let rule = |registry: &str| config::RetentionRule {
+            registry: registry.into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        };
+        let enabled: HashSet<RegistryType> =
+            [RegistryType::Maven, RegistryType::PyPI, RegistryType::Raw]
+                .into_iter()
+                .collect();
+        let note = retention_coverage_note(&enabled, &[rule("maven")]).unwrap();
+        assert!(note.contains("pypi") && note.contains("raw"), "{note}");
+        assert!(
+            !note.contains("maven") && !note.contains("docker"),
+            "{note}"
+        );
+        assert!(retention_coverage_note(&enabled, &[rule("*")]).is_none());
+        assert!(
+            retention_coverage_note(&enabled, &[rule("maven"), rule("pypi"), rule("raw")])
+                .is_none()
         );
     }
 
@@ -6413,5 +7377,52 @@ mod cargo_name_records_before_listening {
             &missing[at..]
         );
         assert!(!rebuilt_before_binding(&late));
+    }
+}
+
+#[cfg(test)]
+mod unanswered_cache_write_tests {
+    use crate::test_helpers::*;
+    use axum::body::Bytes;
+
+    /// A proxied answer is not cached when the store left the request unanswered: no write
+    /// is spawned to wait behind it (#1182). The control: the same call caches when the
+    /// store answered.
+    #[tokio::test]
+    async fn a_request_the_store_left_unanswered_caches_nothing() {
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage(storage);
+        let ((), _) = crate::storage::answer::scope(async {
+            crate::storage::answer::note_unanswered();
+            ctx.state.spawn_cache(
+                "maven",
+                "maven/a/1/a-1.jar".into(),
+                Bytes::from_static(b"A"),
+            );
+            ctx.state.spawn_cache_immutable(
+                "maven",
+                "maven/b/1/b-1.jar".into(),
+                Bytes::from_static(b"B"),
+            );
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(counts.snapshot().get("put").copied().unwrap_or(0), 0);
+
+        let ((), _) = crate::storage::answer::scope(async {
+            ctx.state.spawn_cache(
+                "maven",
+                "maven/c/1/c-1.jar".into(),
+                Bytes::from_static(b"C"),
+            );
+        })
+        .await;
+        for _ in 0..200 {
+            if counts.snapshot().get("put").copied().unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(counts.snapshot().get("put").copied().unwrap_or(0), 1);
     }
 }

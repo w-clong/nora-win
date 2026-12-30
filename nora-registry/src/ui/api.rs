@@ -38,6 +38,7 @@ pub struct RegistryStats {
     pub rpm: usize,
     pub deb: usize,
     pub cpan: usize,
+    pub composer: usize,
     pub hf: usize,
 }
 
@@ -103,6 +104,21 @@ pub struct PackageDetail {
     pub metadata: PackageMetadata,
 }
 
+/// One version of a Composer package NORA holds an archive of.
+#[derive(Serialize)]
+pub struct ComposerVersion {
+    pub version: String,
+    pub size: u64,
+    pub published: String,
+    /// Uploaded to NORA, not cached from an upstream.
+    pub hosted: bool,
+}
+
+#[derive(Serialize)]
+pub struct ComposerDetail {
+    pub versions: Vec<ComposerVersion>,
+}
+
 #[derive(Serialize)]
 pub struct MavenArtifact {
     pub filename: String,
@@ -151,7 +167,10 @@ pub struct RegistryCardStats {
 pub struct MountPoint {
     pub registry: String,
     pub mount_path: String,
+    /// The upstream addresses, for a caller NORA knows; credentials an address carries are cut.
     pub proxy_upstreams: Vec<String>,
+    /// The registry has upstreams the caller is not shown: `proxy_upstreams` is empty for them.
+    pub proxy_hidden: bool,
 }
 
 // ============ API Handlers ============
@@ -181,6 +200,7 @@ pub async fn api_stats(State(state): State<AppState>) -> Json<RegistryStats> {
         rpm: get(RegistryType::Rpm),
         deb: get(RegistryType::Deb),
         cpan: get(RegistryType::Cpan),
+        composer: get(RegistryType::Composer),
         hf: get(RegistryType::HuggingFace),
     })
 }
@@ -214,10 +234,19 @@ pub struct LangQuery {
     pub lang: Option<String>,
 }
 
+/// The upstream address `url` as the dashboard shows it: an `http(s)` address without its
+/// userinfo, judged by the client's parser ([`crate::url_userinfo::for_dashboard`]); `None`
+/// for one that is not shown.
+fn shown_address(url: &str) -> Option<String> {
+    crate::url_userinfo::for_dashboard(url).map(std::borrow::Cow::into_owned)
+}
+
 /// Build the dashboard JSON payload.
 ///
 /// When `authenticated` is false, `proxy_upstreams` is redacted (empty vec)
-/// to avoid leaking upstream registry topology to anonymous callers.
+/// to avoid leaking upstream registry topology to anonymous callers, and
+/// `proxy_hidden` says a registry has upstreams. When it is true, each address
+/// shows without the credentials it may carry.
 pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> DashboardResponse {
     let mut total_storage: u64 = 0;
     let mut total_artifacts: usize = 0;
@@ -245,60 +274,24 @@ pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> 
             size_bytes: size,
         });
 
+        let configured = state.config.upstream_urls_of(*reg);
+        // A caller NORA does not know sees no address; a known one sees each address the
+        // client parser reads, and an address it cannot read stays hidden.
         let proxy_upstreams: Vec<String> = if authenticated {
-            match reg {
-                RegistryType::Docker => state
-                    .config
-                    .docker
-                    .upstreams
-                    .iter()
-                    .map(|u| u.url.clone())
-                    .collect(),
-                RegistryType::Maven => state
-                    .config
-                    .maven
-                    .proxies
-                    .iter()
-                    .map(|p| p.url().to_string())
-                    .collect(),
-                RegistryType::Npm => state
-                    .config
-                    .npm
-                    .upstream_urls()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-                RegistryType::Cargo => state.config.cargo.proxy.clone().into_iter().collect(),
-                RegistryType::PyPI => state
-                    .config
-                    .pypi
-                    .upstreams()
-                    .iter()
-                    .map(|u| u.url().to_string())
-                    .collect(),
-                RegistryType::Go => state.config.go.proxy.clone().into_iter().collect(),
-                RegistryType::Raw => vec![],
-                RegistryType::Gems => state.config.gems.proxy.clone().into_iter().collect(),
-                RegistryType::Terraform => {
-                    state.config.terraform.proxy.clone().into_iter().collect()
-                }
-                RegistryType::Ansible => state.config.ansible.proxy.clone().into_iter().collect(),
-                RegistryType::Nuget => state.config.nuget.proxy.clone().into_iter().collect(),
-                RegistryType::PubDart => state.config.pub_dart.proxy.clone().into_iter().collect(),
-                RegistryType::Conan => state.config.conan.proxy.clone().into_iter().collect(),
-                RegistryType::Rpm => vec![],
-                RegistryType::Deb => vec![],
-                RegistryType::Cpan => state.config.cpan.proxy.clone().into_iter().collect(),
-                RegistryType::HuggingFace => state.config.hf.proxy.clone().into_iter().collect(),
-            }
+            configured
+                .iter()
+                .filter_map(|url| shown_address(url))
+                .collect()
         } else {
             vec![]
         };
+        let proxy_hidden = proxy_upstreams.len() < configured.len();
 
         mount_points.push(MountPoint {
             registry: reg.display_name().to_string(),
             mount_path: reg.mount_point().to_string(),
             proxy_upstreams,
+            proxy_hidden,
         });
     }
 
@@ -417,11 +410,31 @@ pub async fn get_docker_detail(state: &AppState, name: &str) -> DockerDetail {
     // bounded number of listings — one per upstream — instead of scanning every
     // key under docker/, whose cost grew with the whole registry, not the
     // repository being viewed (#986).
-    let mut keys = state
-        .storage
-        .list(&format!("docker/{}/manifests/", name))
-        .await
-        .unwrap_or_default();
+    // A name behind a registry host is never stored bare: `docker/quay.io/…` is the copy an
+    // upstream namespaced `quay.io` serves of another name. Its pushes are under `_/`.
+    let host_first = name
+        .split_once('/')
+        .is_some_and(|(first, _)| first.contains('.'));
+    let mut keys = if host_first {
+        Vec::new()
+    } else {
+        state
+            .storage
+            .list(&format!("docker/{}/manifests/", name))
+            .await
+            .unwrap_or_default()
+    };
+    keys.extend(
+        state
+            .storage
+            .list(&format!(
+                "docker/{}/{}/manifests/",
+                crate::config::QUALIFIED_PUSH_ROOT,
+                name
+            ))
+            .await
+            .unwrap_or_default(),
+    );
 
     for upstream in &state.config.docker.upstreams {
         let ns = upstream.resolved_namespace();
@@ -543,55 +556,46 @@ pub async fn get_docker_detail(state: &AppState, name: &str) -> DockerDetail {
     DockerDetail { tags }
 }
 
-/// List immediate children of a Maven namespace path for hierarchical browsing.
-/// Returns (entries, is_leaf_artifact). A leaf artifact has maven-metadata.xml.
-pub async fn get_maven_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo>, bool) {
+/// The immediate children of a Maven directory, folded from the repository index (#1216):
+/// no storage is walked on a page visit. Returns (entries, is_leaf); a leaf holds files but
+/// no directories, as a version directory does. An index entry is a directory holding files,
+/// carrying their count (sidecars and maven-metadata.xml not counted, as the dashboard counts
+/// them), their bytes (sidecars included) and the newest of their times; a child adds up every
+/// entry at or below it. Nothing at or below `path` is (vec![], false).
+pub fn maven_dir_listing(index: &[RepoInfo], path: &str) -> (Vec<RepoInfo>, bool) {
     let prefix = if path.is_empty() {
-        "maven/".to_string()
+        String::new()
     } else {
-        format!("maven/{}/", path)
+        format!("{path}/")
     };
-    let keys = storage.list(&prefix).await.unwrap_or_default();
-
-    if keys.is_empty() {
-        return (vec![], false);
-    }
-
-    // Leaf = no subdirectories (only direct files like JARs, POMs, checksums)
-    let has_subdirs = keys.iter().any(|k| {
-        k.strip_prefix(&prefix)
-            .is_some_and(|r| !r.is_empty() && r.contains('/'))
-    });
-    if !has_subdirs {
-        return (vec![], true);
-    }
-
-    // Group by immediate child segment (skip direct files like maven-metadata.xml)
-    let mut groups: HashMap<String, (usize, u64, u64)> = HashMap::new();
-    for key in &keys {
-        if let Some(rest) = key.strip_prefix(&prefix) {
-            if rest.is_empty() || !rest.contains('/') {
-                continue;
-            }
-            let child_name = rest.split('/').next().unwrap_or(rest).to_string();
-            let entry = groups.entry(child_name).or_insert((0, 0, 0));
-            entry.0 += 1;
-            if let Some(meta) = storage.stat(key).await {
-                entry.1 += meta.size;
-                if meta.modified > entry.2 {
-                    entry.2 = meta.modified;
-                }
-            }
+    let mut holds_files = false;
+    let mut groups: HashMap<&str, (usize, u64, u64)> = HashMap::new();
+    for entry in index {
+        if entry.name == path {
+            holds_files = true;
+            continue;
         }
+        let Some(rest) = entry.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let child = rest.split('/').next().unwrap_or(rest);
+        let group = groups.entry(child).or_insert((0, 0, 0));
+        group.0 += entry.versions;
+        group.1 += entry.size;
+        group.2 = group.2.max(entry.modified);
+    }
+    if groups.is_empty() {
+        return (vec![], holds_files);
     }
 
     let mut result: Vec<RepoInfo> = groups
         .into_iter()
         .map(|(name, (count, size, modified))| RepoInfo {
-            name,
+            name: name.to_string(),
             versions: count,
             size,
             updated: format_timestamp(modified),
+            modified,
             ..Default::default()
         })
         .collect();
@@ -600,25 +604,69 @@ pub async fn get_maven_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoIn
     (result, false)
 }
 
+/// The files of one Maven directory with their sizes, from one listing that carries them.
 pub async fn get_maven_detail(storage: &Storage, path: &str) -> MavenDetail {
     let prefix = format!("maven/{}/", path);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    let listed = storage.list_with_meta(&prefix).await;
+    let entries = listed.unwrap_or_else(|e| {
+        tracing::warn!(prefix = %prefix, error = %e.operator_detail(), "ui: maven directory not listed");
+        Vec::new()
+    });
 
-    let mut artifacts = Vec::new();
-    for key in &keys {
-        if let Some(filename) = key.strip_prefix(&prefix) {
-            if filename.contains('/') {
-                continue;
-            }
-            let size = storage.stat(key).await.map(|m| m.size).unwrap_or(0);
-            artifacts.push(MavenArtifact {
+    let artifacts = entries
+        .into_iter()
+        .filter_map(|(key, meta)| {
+            let filename = key.strip_prefix(&prefix)?;
+            (!filename.contains('/')).then(|| MavenArtifact {
                 filename: filename.to_string(),
-                size,
-            });
-        }
-    }
+                size: meta.size,
+            })
+        })
+        .collect();
 
     MavenDetail { artifacts }
+}
+
+/// The files under one prefix with their size and time, from listings rather than a stat
+/// per file — a HEAD per file on an object store (#1172).
+struct Listed {
+    /// Under the current form of their keys, named as reads find them.
+    current: Vec<(String, crate::storage::FileMeta)>,
+    /// Every file a read finds, by key: `current`, and the files stored under an older form
+    /// of their key that reads still fall back to (`_at_`, NORA 0.9.2 and earlier, on S3), the
+    /// current form first as a read tries it first.
+    readable: HashMap<String, crate::storage::FileMeta>,
+}
+
+impl Listed {
+    /// The files under `prefix`; `None` when a listing fails. A failed listing is not an
+    /// empty one: the caller then asks per file, as before #1172, instead of showing what
+    /// is stored as missing.
+    async fn of(storage: &Storage, prefix: &str) -> Option<Listed> {
+        let listed = match storage.list_with_meta_as_read(prefix).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!(prefix, error = %e.operator_detail(), "listing failed; the page reads each file's metadata instead");
+                return None;
+            }
+        };
+        let current = listed.current;
+        let mut readable: HashMap<_, _> = listed.older.unwrap_or_default().into_iter().collect();
+        readable.extend(current.iter().cloned());
+        Some(Listed { current, readable })
+    }
+}
+
+/// What a read finds of `key`: from `listed` when its listings answered, else a stat.
+async fn stored_meta(
+    storage: &Storage,
+    listed: Option<&Listed>,
+    key: &str,
+) -> Option<crate::storage::FileMeta> {
+    match listed {
+        Some(files) => files.readable.get(key).cloned(),
+        None => storage.stat(key).await,
+    }
 }
 
 /// The versions a package's stored tarballs add to the ones its packument names (`listed`,
@@ -652,6 +700,11 @@ pub async fn get_npm_detail(
     let mut prerelease_count: usize = 0;
     // Every version the packument names, shown or not, so a stored tarball adds only the rest.
     let mut listed = std::collections::HashSet::new();
+
+    // The package's stored tarballs with their sizes, from listings: whether a version the
+    // packument names is cached is looked up there, not stat'ed per version (#1172).
+    let tarballs = format!("npm/{}/tarballs/", name);
+    let stored = Listed::of(storage, &tarballs).await;
 
     // Parse metadata.json for version info
     if let Ok(data) = storage.get(&metadata_key).await {
@@ -692,11 +745,11 @@ pub async fn get_npm_detail(
                     };
                     let tarball_key =
                         format!("npm/{}/tarballs/{}-{}.tgz", name, name_part, version);
-                    let (size, cached) = if let Some(meta) = storage.stat(&tarball_key).await {
-                        (meta.size, true)
-                    } else {
-                        (meta_size, false)
-                    };
+                    let (size, cached) =
+                        match stored_meta(storage, stored.as_ref(), &tarball_key).await {
+                            Some(meta) => (meta.size, true),
+                            None => (meta_size, false),
+                        };
 
                     stable_versions.push(VersionInfo {
                         version: version.clone(),
@@ -712,9 +765,9 @@ pub async fn get_npm_detail(
     // A tarball stored without its packument is a stored version too: a lockfile install
     // fetches tarballs only, and with release dates off no packument is cached. List every
     // stored tarball of this package the packument does not name.
-    let tarballs = format!("npm/{}/tarballs/", name);
-    if let Ok(stored) = storage.list_with_meta(&tarballs).await {
+    if let Some(stored) = stored {
         let files = stored
+            .current
             .into_iter()
             .filter_map(|(key, meta)| Some((key.strip_prefix(&tarballs)?.to_string(), meta)));
         for (version, meta) in stored_only_versions(name, &listed, files) {
@@ -825,22 +878,18 @@ pub async fn get_cargo_detail(
     show_all: bool,
 ) -> PackageDetail {
     let prefix = format!("cargo/{}/", name);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per crate file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
 
     let mut versions = Vec::new();
-    for key in keys.iter().filter(|k| ends_with_ci(k, ".crate")) {
+    for (key, meta) in entries.iter().filter(|(k, _)| ends_with_ci(k, ".crate")) {
         if let Some(rest) = key.strip_prefix(&prefix) {
             let parts: Vec<_> = rest.split('/').collect();
             if !parts.is_empty() {
-                let (size, published) = if let Some(meta) = storage.stat(key).await {
-                    (meta.size, format_timestamp(meta.modified))
-                } else {
-                    (0, "N/A".to_string())
-                };
                 versions.push(VersionInfo {
                     version: parts[0].to_string(),
-                    size,
-                    published,
+                    size: meta.size,
+                    published: format_timestamp(meta.modified),
                     cached: true,
                 });
             }
@@ -919,21 +968,17 @@ pub async fn get_pypi_detail(
     show_all: bool,
 ) -> PackageDetail {
     let prefix = format!("pypi/{}/", name);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
 
     let mut versions = Vec::new();
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(filename) = key.strip_prefix(&prefix) {
             if let Some(version) = extract_pypi_version(name, filename) {
-                let (size, published) = if let Some(meta) = storage.stat(key).await {
-                    (meta.size, format_timestamp(meta.modified))
-                } else {
-                    (0, "N/A".to_string())
-                };
                 versions.push(VersionInfo {
                     version,
-                    size,
-                    published,
+                    size: meta.size,
+                    published: format_timestamp(meta.modified),
                     cached: true,
                 });
             }
@@ -959,14 +1004,16 @@ pub async fn get_go_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo>
     } else {
         format!("go/{}/", path)
     };
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing: a stat per file is a HEAD per file on an
+    // object store (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
 
-    if keys.is_empty() {
+    if entries.is_empty() {
         return (vec![], false);
     }
 
     // Leaf detection: if any key under this prefix contains /@v/ → this is a module
-    let is_module = keys.iter().any(|k| {
+    let is_module = entries.iter().any(|(k, _)| {
         k.strip_prefix(&prefix)
             .is_some_and(|r| r.starts_with("@v/"))
     });
@@ -976,7 +1023,7 @@ pub async fn get_go_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo>
 
     // Group by immediate child segment (skip @latest and other direct files)
     let mut groups: HashMap<String, (usize, u64, u64)> = HashMap::new();
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(rest) = key.strip_prefix(&prefix) {
             if rest.is_empty() || !rest.contains('/') {
                 continue;
@@ -988,12 +1035,8 @@ pub async fn get_go_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo>
             }
             let entry = groups.entry(child_name).or_insert((0, 0, 0));
             entry.0 += 1;
-            if let Some(meta) = storage.stat(key).await {
-                entry.1 += meta.size;
-                if meta.modified > entry.2 {
-                    entry.2 = meta.modified;
-                }
-            }
+            entry.1 += meta.size;
+            entry.2 = entry.2.max(meta.modified);
         }
     }
 
@@ -1178,9 +1221,14 @@ pub async fn get_go_detail(
         }
     }
 
-    // Also scan for .zip files that might exist without being in the list
-    let keys = storage.list(&prefix).await.unwrap_or_default();
-    for key in keys.iter().filter(|k| ends_with_ci(k, ".zip")) {
+    // Also scan for .zip files that might exist without being in the list. The listings
+    // carry each file's size and time, so no version costs a stat (#1172).
+    let stored = Listed::of(storage, &prefix).await;
+    let current = stored
+        .as_ref()
+        .map(|l| l.current.as_slice())
+        .unwrap_or_default();
+    for (key, _) in current.iter().filter(|(k, _)| ends_with_ci(k, ".zip")) {
         if let Some(rest) = key.strip_prefix(&prefix) {
             if let Some(version) = rest.strip_suffix(".zip") {
                 if !known_versions.iter().any(|v| v == version) {
@@ -1190,8 +1238,7 @@ pub async fn get_go_detail(
         }
     }
 
-    let list_ts = storage
-        .stat(&list_key)
+    let list_ts = stored_meta(storage, stored.as_ref(), &list_key)
         .await
         .map(|m| format_timestamp(m.modified))
         .unwrap_or_else(|| "N/A".to_string());
@@ -1199,11 +1246,12 @@ pub async fn get_go_detail(
     let mut versions = Vec::new();
     for v in &known_versions {
         let zip_key = format!("{}{}.zip", prefix, v);
-        let (size, published, cached) = if let Some(meta) = storage.stat(&zip_key).await {
-            (meta.size, format_timestamp(meta.modified), true)
-        } else {
-            (0, list_ts.clone(), false)
-        };
+        let (size, published, cached) =
+            if let Some(meta) = stored_meta(storage, stored.as_ref(), &zip_key).await {
+                (meta.size, format_timestamp(meta.modified), true)
+            } else {
+                (0, list_ts.clone(), false)
+            };
         versions.push(VersionInfo {
             version: v.clone(),
             size,
@@ -1462,25 +1510,21 @@ async fn get_conan_detail(
     // Conan: conan/{name}/{version}/_/_/revisions.json (metadata)
     // Actual files: conan/{name}/{version}/_/_/{rrev}/export/* or /packages/*/
     let prefix = format!("conan/{}/", name);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
     let mut version_data: HashMap<String, (u64, u64, bool)> = HashMap::new(); // (size, mtime, has_content)
 
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(rest) = key.strip_prefix(&prefix) {
             if let Some(version) = rest.split('/').next() {
                 let entry = version_data
                     .entry(version.to_string())
                     .or_insert((0, 0, false));
-                let is_content = !ends_with_ci(key, "/revisions.json");
-                if let Some(meta) = storage.stat(key).await {
-                    if is_content {
-                        entry.0 += meta.size;
-                        entry.2 = true;
-                    }
-                    if meta.modified > entry.1 {
-                        entry.1 = meta.modified;
-                    }
+                if !ends_with_ci(key, "/revisions.json") {
+                    entry.0 += meta.size;
+                    entry.2 = true;
                 }
+                entry.1 = entry.1.max(meta.modified);
             }
         }
     }
@@ -1672,25 +1716,21 @@ async fn get_pub_detail(
 ) -> PackageDetail {
     // Pub: pub/packages/{name}/versions/{version}.tar.gz
     let prefix = format!("pub/packages/{}/versions/", name);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per archive (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
     let mut versions = Vec::new();
 
-    for key in &keys {
+    for (key, meta) in &entries {
         if ends_with_ci(key, ".sha256") {
             continue;
         }
         if let Some(rest) = key.strip_prefix(&prefix) {
             let version = rest.trim_end_matches(".tar.gz").to_string();
             if !version.is_empty() {
-                let (size, published) = if let Some(meta) = storage.stat(key).await {
-                    (meta.size, format_timestamp(meta.modified))
-                } else {
-                    (0, "N/A".to_string())
-                };
                 versions.push(VersionInfo {
                     version,
-                    size,
-                    published,
+                    size: meta.size,
+                    published: format_timestamp(meta.modified),
                     cached: true,
                 });
             }
@@ -1728,26 +1768,25 @@ async fn get_ansible_detail(
         }
     };
 
-    let keys = storage.list("ansible/download/").await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per archive (#1172).
+    let entries = storage
+        .list_with_meta("ansible/download/")
+        .await
+        .unwrap_or_default();
     let prefix = format!("{}-{}-", ns, col);
     let mut versions = Vec::new();
 
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(filename) = key
             .strip_prefix("ansible/download/")
             .and_then(|f| f.strip_suffix(".tar.gz"))
         {
             if let Some(version) = filename.strip_prefix(&prefix) {
                 if !version.is_empty() {
-                    let (size, published) = if let Some(meta) = storage.stat(key).await {
-                        (meta.size, format_timestamp(meta.modified))
-                    } else {
-                        (0, "N/A".to_string())
-                    };
                     versions.push(VersionInfo {
                         version: version.to_string(),
-                        size,
-                        published,
+                        size: meta.size,
+                        published: format_timestamp(meta.modified),
                         cached: true,
                     });
                 }
@@ -1909,6 +1948,72 @@ pub async fn get_cpan_detail(
     }
 }
 
+/// Composer detail: the versions of `vendor/package` NORA holds an archive of, uploaded
+/// and cached, newest first. `name` must be a valid package name; any other yields none.
+pub async fn get_composer_detail(storage: &Storage, name: &str) -> ComposerDetail {
+    let versions = crate::registry::composer::stored_versions(storage, name)
+        .await
+        .into_iter()
+        .map(|v| ComposerVersion {
+            version: v.version,
+            size: v.size,
+            published: format_timestamp(v.modified),
+            hosted: v.hosted,
+        })
+        .collect();
+    ComposerDetail { versions }
+}
+
+/// Hugging Face detail: the files cached for repository `repo` (`name` or `org/name`), each
+/// under the digest it is stored by, newest first. `None` when `repo` is not a repository id
+/// (one or two segments of letters, digits, `-`, `_` and `.`, starting with a letter or digit).
+pub async fn get_hf_detail(storage: &Storage, repo: &str) -> Option<PackageDetail> {
+    let segments: Vec<&str> = repo.split('/').collect();
+    let valid = (1..=2).contains(&segments.len())
+        && segments.iter().all(|segment| {
+            segment
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && !segment.contains("..")
+        });
+    if !valid {
+        return None;
+    }
+    let prefix = format!("hf/models/{}/blobs/", repo.to_ascii_lowercase());
+    let mut files: Vec<(String, u64, u64)> = storage
+        .list_with_meta(&prefix)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, meta)| {
+            let digest = key.strip_prefix(&prefix)?;
+            (!digest.is_empty() && !digest.contains('/'))
+                .then(|| (digest.to_string(), meta.size, meta.modified))
+        })
+        .collect();
+    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let total_stable = files.len();
+    let versions = files
+        .into_iter()
+        .map(|(digest, size, modified)| VersionInfo {
+            version: digest,
+            size,
+            published: format_timestamp(modified),
+            cached: true,
+        })
+        .collect();
+    Some(PackageDetail {
+        versions,
+        prerelease_count: 0,
+        total_stable,
+        metadata: PackageMetadata::default(),
+    })
+}
+
 /// Fallback: scan storage for files matching {registry}/{name}/*
 async fn get_storage_scan_detail(
     storage: &Storage,
@@ -1918,9 +2023,10 @@ async fn get_storage_scan_detail(
     show_all: bool,
 ) -> PackageDetail {
     let prefix = format!("{}/{}/", registry, name);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
     let mut versions = Vec::new();
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(rest) = key.strip_prefix(&prefix) {
             let version = rest
                 .trim_end_matches(".tar.gz")
@@ -1929,15 +2035,10 @@ async fn get_storage_scan_detail(
                 .trim_end_matches(".tgz")
                 .to_string();
             if !version.is_empty() && !version.contains('/') {
-                let (size, published) = if let Some(meta) = storage.stat(key).await {
-                    (meta.size, format_timestamp(meta.modified))
-                } else {
-                    (0, "N/A".to_string())
-                };
                 versions.push(VersionInfo {
                     version,
-                    size,
-                    published,
+                    size: meta.size,
+                    published: format_timestamp(meta.modified),
                     cached: true,
                 });
             }
@@ -2112,11 +2213,12 @@ fn extract_pypi_version(name: &str, filename: &str) -> Option<String> {
 
 pub async fn get_raw_detail(storage: &Storage, group: &str) -> PackageDetail {
     let prefix = format!("raw/{}/", group);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
 
     let mut versions = Vec::new();
 
-    if keys.is_empty() {
+    if entries.is_empty() {
         // Root-level file: "raw/myfile.txt" (no subdirectory)
         let direct_key = format!("raw/{}", group);
         if let Some(meta) = storage.stat(&direct_key).await {
@@ -2135,17 +2237,12 @@ pub async fn get_raw_detail(storage: &Storage, group: &str) -> PackageDetail {
         }
     }
 
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(filename) = key.strip_prefix(&prefix) {
-            let (size, published) = if let Some(meta) = storage.stat(key).await {
-                (meta.size, format_timestamp(meta.modified))
-            } else {
-                (0, "N/A".to_string())
-            };
             versions.push(VersionInfo {
                 version: filename.to_string(),
-                size,
-                published,
+                size: meta.size,
+                published: format_timestamp(meta.modified),
                 cached: true,
             });
         }
@@ -2163,9 +2260,10 @@ pub async fn get_raw_detail(storage: &Storage, group: &str) -> PackageDetail {
 /// Returns (entries, is_directory). If the path is a single file, returns empty vec + false.
 pub async fn get_raw_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo>, bool) {
     let prefix = format!("raw/{}/", path);
-    let keys = storage.list(&prefix).await.unwrap_or_default();
+    // Size and time come with the listing, not a stat (a HEAD) per file (#1172).
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
 
-    if keys.is_empty() {
+    if entries.is_empty() {
         // Check if it's a direct file
         let direct_key = format!("raw/{}", path);
         if storage.stat(&direct_key).await.is_some() {
@@ -2177,7 +2275,7 @@ pub async fn get_raw_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo
     // Group by immediate child segment
     let mut groups: HashMap<String, (usize, u64, u64, bool)> = HashMap::new();
 
-    for key in &keys {
+    for (key, meta) in &entries {
         if let Some(rest) = key.strip_prefix(&prefix) {
             if rest.is_empty() {
                 continue;
@@ -2189,12 +2287,8 @@ pub async fn get_raw_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo
                 .entry(child_name)
                 .or_insert((0, 0, 0, is_direct_file));
             entry.0 += 1;
-            if let Some(meta) = storage.stat(key).await {
-                entry.1 += meta.size;
-                if meta.modified > entry.2 {
-                    entry.2 = meta.modified;
-                }
-            }
+            entry.1 += meta.size;
+            entry.2 = entry.2.max(meta.modified);
         }
     }
 
@@ -2206,6 +2300,7 @@ pub async fn get_raw_dir_listing(storage: &Storage, path: &str) -> (Vec<RepoInfo
             size,
             updated: format_timestamp(modified),
             is_file,
+            modified,
         })
         .collect();
 
@@ -2512,5 +2607,113 @@ mod registry_stats_cover_every_registry {
             .map(|rt| rt.as_str().to_string())
             .collect();
         assert_eq!(keys, names);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod userinfo_tests {
+    use super::shown_address;
+
+    /// Every spelling of an address is judged by the parser the proxy client sends with: what
+    /// the dashboard shows has the host, port, path and query of the request reqwest builds
+    /// from the configured address, and none of the credentials that request carries.
+    #[test]
+    fn an_address_shows_as_the_client_reads_it_without_its_credentials() {
+        let forms = [
+            "https://ci-bot:s3cr3t@mirror.example/simple",
+            "https:///ci-bot:s3cr3t@mirror.example/simple",
+            "https:/ci-bot:s3cr3t@mirror.example/simple",
+            "https://ci-bot@mirror.example/simple",
+            "https://ci%40bot:s3%40cr3t@mirror.example/simple",
+            "https://ci-bot:s3@cr3t@mirror.example/x",
+            "https://ci-bot:s3cr3t@[2001:db8::1]:8443/simple",
+            "https://ci-bot:s3cr3t@mirror.example:8443/simple",
+            "https://mirror.example\\@scope/pkg",
+            "https://mirror.example/@scope/pkg",
+            "https://mirror.example/simple?ref=a@b",
+            "https://mirror.example/simple#a@b",
+            "https://registry.npmjs.org",
+        ];
+        let client = reqwest::Client::new();
+        for form in forms {
+            let sent = client.get(form).build().unwrap();
+            let shown = shown_address(form).unwrap_or_else(|| panic!("{form} parses"));
+            let shown_url = reqwest::Url::parse(&shown).unwrap();
+            let sent_url = sent.url();
+            assert_eq!(shown_url.host_str(), sent_url.host_str(), "{form}: host");
+            assert_eq!(
+                shown_url.port_or_known_default(),
+                sent_url.port_or_known_default(),
+                "{form}"
+            );
+            assert_eq!(shown_url.path(), sent_url.path(), "{form}: path");
+            assert_eq!(shown_url.query(), sent_url.query(), "{form}: query");
+            assert_eq!(shown_url.username(), "", "{form}: no user");
+            assert_eq!(shown_url.password(), None, "{form}: no password");
+            for secret in [
+                "ci-bot",
+                "ci%40bot",
+                "ci@bot",
+                "s3cr3t",
+                "s3%40cr3t",
+                "cr3t",
+            ] {
+                assert!(!shown.contains(secret), "{form} shows {secret}: {shown}");
+            }
+        }
+    }
+
+    /// An address the client cannot parse is not shown at all, rather than as written.
+    #[test]
+    fn an_address_that_does_not_parse_is_not_shown() {
+        for form in [
+            "ci-bot:s3cr3t@mirror.example/simple",
+            "ftp://ci-bot:s3cr3t@mirror.example/simple",
+            "not an address",
+            "",
+        ] {
+            assert_eq!(shown_address(form), None, "{form}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod maven_detail_over_an_unreadable_directory {
+    //! A Maven page whose directory cannot be read in full logs the directory for the operator
+    //! and shows no path.
+    use crate::test_helpers::{body_bytes, create_test_context_with_storage, send, LogCapture};
+    use axum::http::Method;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn the_unreadable_directory_is_in_the_log_not_in_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+        storage
+            .put("maven/com/example/lib/1.0/lib-1.0.jar", b"jar")
+            .await
+            .unwrap();
+        let sub = dir.path().join("maven/com/example/lib/1.0/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ctx = create_test_context_with_storage(storage);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sub).is_err();
+        let (capture, guard) = LogCapture::start();
+        let page = send(&ctx.app, Method::GET, "/ui/maven/com/example/lib/1.0", "").await;
+        let body = String::from_utf8_lossy(&body_bytes(page).await).into_owned();
+        drop(guard);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert!(!body.contains("1.0/sub"), "no path in the page");
+        // The page's own line names the directory (the index rebuild logs it too, apart).
+        let log = capture.text();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("ui: maven directory not listed")
+                    && line.contains("maven/com/example/lib/1.0/sub")),
+            "path in the page's log line: {log}"
+        );
     }
 }

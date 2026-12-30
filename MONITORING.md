@@ -29,6 +29,7 @@ Import `dist/grafana-dashboard.json` into Grafana (Dashboards > Import > Upload 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `nora_cache_requests_total` | counter | registry, result | Cache lookups (`result`: hit / miss) |
+| `nora_proxy_stale_served_total` | counter | registry | Answers served from a stored copy the upstream could not revalidate (failed, timed out, breaker open); each carries `X-Nora-Stale: true`. Counted by Terraform metadata (#1230) |
 
 ### Upstream Proxy
 
@@ -61,7 +62,7 @@ Import `dist/grafana-dashboard.json` into Grafana (Dashboards > Import > Upload 
 
 `registry` on both is the breaker key: the format name (`cargo`, `go`, …), or
 `<format>:<upstream URL>` for formats with a breaker per configured upstream (Docker,
-PyPI and npm), credentials stripped — e.g. `pypi:https://pypi.org/simple`. Match a format
+PyPI, npm and Maven), credentials stripped — e.g. `pypi:https://pypi.org/simple`. Match a format
 with `registry=~"pypi(:.*)?"`, not `registry="pypi"`.
 
 ### Security

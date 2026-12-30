@@ -121,12 +121,14 @@ fn upstream(answer: impl Fn(&str) -> String + Send + 'static) -> Upstream {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let _ = stream.write_all(answer(&line).as_bytes());
+            // Kept before the answer goes out: the test reads the log once NORA has answered,
+            // which can be before this thread runs again.
             let authorized = head.lines().any(|h| h.starts_with("authorization:"));
             log.lock().unwrap().push(format!(
                 "{line}{}",
                 if authorized { " +authorization" } else { "" }
             ));
+            let _ = stream.write_all(answer(&line).as_bytes());
         }
     });
     Upstream { port, seen }
@@ -177,6 +179,9 @@ fn a_tarball_redirected_to_another_origin_is_fetched_without_the_credential() {
         }
     });
     *registry.lock().unwrap() = registry_upstream.port;
+    // The storage host is GitHub's in production, public; here it is on loopback, which NORA
+    // reaches only when the operator names it.
+    let storage = format!("http://127.0.0.1:{to}");
     let server = serve(&[
         (
             "NORA_NPM_PROXY",
@@ -185,6 +190,7 @@ fn a_tarball_redirected_to_another_origin_is_fetched_without_the_credential() {
                 registry_upstream.port
             ),
         ),
+        ("NORA_UPSTREAM_INSIDE_HOSTS", &storage),
         ("RUST_LOG", "debug"),
     ]);
     let status = status_of(server.port, "/npm/pkg/-/pkg-1.0.0.tgz");

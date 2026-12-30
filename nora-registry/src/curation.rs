@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq;
 // Registry Type (re-export from shared module)
 // ============================================================================
 
+pub use crate::datetime::parse_iso8601_to_unix;
 pub use crate::registry_type::RegistryType;
 pub use nora_registry::pypi_files::{parse_pypi_version, pep503_normalize};
 
@@ -116,9 +117,10 @@ pub trait ProxyFilter: Send + Sync {
     fn evaluate(&self, request: &FilterRequest) -> Decision;
 
     /// Whether this filter's decision for `registry` turns on a download's release date
-    /// ([`FilterRequest::publish_date`]).
+    /// ([`FilterRequest::publish_date`]). A filter that does not say otherwise is taken to read
+    /// it: the date is then read when it was not needed, never left out when it was (#1368).
     fn reads_release_date(&self, _registry: RegistryType) -> bool {
-        false
+        true
     }
 }
 
@@ -192,6 +194,35 @@ impl CurationEngine {
                 .filters
                 .iter()
                 .any(|filter| filter.reads_release_date(registry))
+    }
+
+    /// Whether a download's release date can change the decision for `request` (whose
+    /// `publish_date` is not read): the chain runs as [`decide`](Self::decide) does — namespace
+    /// isolation, the mode, a bypass token, then the filters in order — and the first filter that
+    /// reads the date, met before any filter decides, makes it `true`. Filters before it read no
+    /// date, so when one of them decides, the decision is the same with any date or none. Nothing
+    /// is counted or logged.
+    pub fn release_date_decides(&self, request: &FilterRequest) -> bool {
+        if let Some(ref ns_filter) = self.namespace_filter {
+            if ns_filter.reads_release_date(request.registry) {
+                return true;
+            }
+            if matches!(ns_filter.evaluate(request), Decision::Block { .. }) {
+                return false;
+            }
+        }
+        if self.config.mode == CurationMode::Off || request.bypass {
+            return false;
+        }
+        for filter in &self.filters {
+            if filter.reads_release_date(request.registry) {
+                return true;
+            }
+            if !matches!(filter.evaluate(request), Decision::Skip) {
+                return false;
+            }
+        }
+        false
     }
 
     /// Whether curation reads a download's name: it is on (audit logs what it would refuse),
@@ -353,17 +384,7 @@ pub fn check_download(
     version: RequestVersion,
     publish_date: Option<i64>,
 ) -> Option<Response> {
-    let bypass = match bypass_token {
-        Some(token) => headers
-            .get("x-nora-bypass-token")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                // Constant-time comparison to prevent timing side-channel
-                v.as_bytes().ct_eq(token.as_bytes()).into()
-            })
-            .unwrap_or(false),
-        None => false,
-    };
+    let bypass = bypass_presented(bypass_token, headers);
 
     let request = FilterRequest {
         registry,
@@ -404,6 +425,44 @@ pub fn check_download(
         }
         Decision::Allow | Decision::Skip => None,
     }
+}
+
+/// Whether the request carries the configured bypass token (`X-Nora-Bypass-Token`), compared in
+/// constant time. No token configured → `false`.
+fn bypass_presented(bypass_token: Option<&str>, headers: &axum::http::HeaderMap) -> bool {
+    match bypass_token {
+        Some(token) => headers
+            .get("x-nora-bypass-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                // Constant-time comparison to prevent timing side-channel
+                v.as_bytes().ct_eq(token.as_bytes()).into()
+            })
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Whether [`check_download`] with the same arguments needs the download's release date to
+/// decide ([`CurationEngine::release_date_decides`]). `false` means the decision is the same with
+/// any date or none, so a handler asks storage for no date: a refusal by name reads nothing.
+pub fn download_needs_release_date(
+    engine: &CurationEngine,
+    bypass_token: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    registry: RegistryType,
+    name: &str,
+    version: RequestVersion,
+) -> bool {
+    engine.release_date_decides(&FilterRequest {
+        registry,
+        upstream: None,
+        name: name.to_string(),
+        version,
+        integrity: None,
+        bypass: bypass_presented(bypass_token, headers),
+        publish_date: None,
+    })
 }
 
 /// Check namespace isolation only — no full curation pipeline.
@@ -491,44 +550,14 @@ pub async fn extract_mtime_as_publish_date(
     storage: &crate::storage::Storage,
     key: &str,
 ) -> Option<i64> {
-    storage.stat(key).await.map(|m| m.modified as i64)
+    storage.stat(key).await.map(|m| publish_date_of(&m))
 }
 
-/// Parse an ISO 8601 / RFC 3339 date string to a Unix timestamp (seconds).
-///
-/// Handles common formats from registry metadata:
-/// - `2024-01-15T10:30:00Z` (Go .info `Time` field)
-/// - `2024-01-15T10:30:00.123Z` (npm `time` field)
-/// - `2024-01-15T10:30:00+00:00` (PyPI `upload_time_iso_8601`)
-/// - `2024-01-15T10:30:00.000+0000` (Conan `time` field — non-standard tz offset)
-///
-/// Returns `None` if the string is not parseable.
-pub fn parse_iso8601_to_unix(s: &str) -> Option<i64> {
-    use chrono::{DateTime, FixedOffset, NaiveDateTime};
-
-    // Try RFC 3339 / ISO 8601 with timezone
-    if let Ok(dt) = DateTime::<FixedOffset>::parse_from_rfc3339(s) {
-        return Some(dt.timestamp());
-    }
-
-    // Try without timezone (assume UTC) — some registries omit the Z
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(ndt.and_utc().timestamp());
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(ndt.and_utc().timestamp());
-    }
-
-    // Try non-standard offset format without colon: +0000, +0530
-    // (Conan center uses this format)
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z") {
-        return Some(dt.timestamp());
-    }
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z") {
-        return Some(dt.timestamp());
-    }
-
-    None
+/// The publish date curation reads from a stored file's metadata: its mtime (see
+/// [`extract_mtime_as_publish_date`]). One formula for a handler that already holds the
+/// metadata and one that asks for it.
+pub fn publish_date_of(meta: &crate::storage::FileMeta) -> i64 {
+    meta.modified as i64
 }
 
 /// Whether a check of this artifact's bytes could refuse them: in enforce mode, the filter chain
@@ -1169,8 +1198,8 @@ pub fn pub_version_key(version: &str) -> Option<String> {
 /// parsed versions, so `1.0-1`, `1.0.post1` and `1.0.0.post1` are one version); NuGet's in
 /// NuGet's lowercase normal form (`13.0`, `13.0.0.0` and `13.0.0+build` are `13.0.0`); npm's as
 /// npm publishes them (`v1.3.0` is `1.3.0`); Go's as the go command reads them (`v1.2` is
-/// `v1.2.0`); pub's as pub.dev keeps them (`01.0.0` is `1.0.0`); every other registry's as
-/// written. A string the format would not parse compares as written (NuGet's in lowercase:
+/// `v1.2.0`); pub's as pub.dev keeps them (`01.0.0` is `1.0.0`); Composer's in its normal form
+/// (`v1.0` and `1.0.0.0` are one version); every other registry's as written. A string the format would not parse compares as written (NuGet's in lowercase:
 /// NuGet compares versions without case).
 pub fn curation_version(registry: RegistryType, version: &str) -> String {
     match registry {
@@ -1179,6 +1208,9 @@ pub fn curation_version(registry: RegistryType, version: &str) -> String {
         RegistryType::Npm => npm_version_key(version).unwrap_or_else(|| version.to_string()),
         RegistryType::Go => go_version_key(version).unwrap_or_else(|| version.to_string()),
         RegistryType::PubDart => pub_version_key(version).unwrap_or_else(|| version.to_string()),
+        // Composer's normal form: `v1.0` and `1.0.0.0` are one version.
+        RegistryType::Composer => crate::registry::composer::normalize_version(version)
+            .unwrap_or_else(|| version.to_string()),
         // A Hub commit is hex, served in lower case.
         RegistryType::HuggingFace => version.to_lowercase(),
         _ => version.to_string(),
@@ -1196,6 +1228,7 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
             RegistryType::Npm => npm_version_key(version),
             RegistryType::Go => go_version_key(version),
             RegistryType::PubDart => pub_version_key(version),
+            RegistryType::Composer => crate::registry::composer::normalize_version(version),
             _ => None,
         };
         // NuGet compares versions without case: the pattern and the spelling both fold.
@@ -1212,7 +1245,8 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
 
 /// A package name in the form its registry looks it up: PyPI per PEP 503, NuGet and Terraform
 /// in lowercase (NuGet ids resolve without case; Terraform lowercases provider names and
-/// registry.terraform.io answers provider and module paths in any case), Hugging Face repo ids
+/// registry.terraform.io answers provider and module paths in any case), Composer in lowercase
+/// (Composer lowercases a name before it asks a repository), Hugging Face repo ids
 /// in lowercase (the Hub answers `Org/Model` with a redirect to `org/model`), cargo as crates.io's
 /// `canon_crate_name` (lowercase, `-` as `_`: `Evil-Crate` and `evil_crate` are one crate),
 /// every other registry as written. Requests,
@@ -1222,9 +1256,11 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
 pub fn curation_name(registry: RegistryType, name: &str) -> String {
     match registry {
         RegistryType::PyPI => pep503_normalize(name),
-        RegistryType::Nuget | RegistryType::Terraform | RegistryType::HuggingFace => {
-            name.to_lowercase()
-        }
+        // Composer lowercases a package name before it looks it up.
+        RegistryType::Nuget
+        | RegistryType::Terraform
+        | RegistryType::HuggingFace
+        | RegistryType::Composer => name.to_lowercase(),
         RegistryType::Cargo => name.to_lowercase().replace('-', "_"),
         _ => name.to_string(),
     }
@@ -1440,7 +1476,7 @@ pub struct BlocklistRule {
 /// - `"foo*"` — prefix match
 /// - `"*foo"` — suffix match
 /// - exact string comparison otherwise
-fn glob_match(pattern: &str, value: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, value: &str) -> bool {
     pattern_holds(pattern, value, str::to_string, '.')
 }
 
@@ -1550,6 +1586,11 @@ impl BlocklistFilter {
 }
 
 impl ProxyFilter for BlocklistFilter {
+    /// Decides by name, version and hash only.
+    fn reads_release_date(&self, _registry: RegistryType) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "blocklist"
     }
@@ -1701,6 +1742,11 @@ impl AllowlistFilter {
 }
 
 impl ProxyFilter for AllowlistFilter {
+    /// Decides by name, version and hash only.
+    fn reads_release_date(&self, _registry: RegistryType) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "allowlist"
     }
@@ -1794,6 +1840,11 @@ impl NamespaceFilter {
 }
 
 impl ProxyFilter for NamespaceFilter {
+    /// Decides by name, version and hash only.
+    fn reads_release_date(&self, _registry: RegistryType) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "namespace"
     }
@@ -4605,6 +4656,9 @@ mod min_release_age_tests {
                     reason: "test".to_string(),
                 }
             }
+            fn reads_release_date(&self, _registry: RegistryType) -> bool {
+                false
+            }
         }
         let hour = || (3600, "1h".to_string());
         for &rt in RegistryType::all() {
@@ -4639,6 +4693,133 @@ mod min_release_age_tests {
                 );
             }
         }
+    }
+
+    /// #1368: a filter that does not say whether it reads the release date is taken to read it.
+    #[test]
+    fn a_filter_reads_the_release_date_unless_it_says_otherwise() {
+        struct Quiet;
+        impl ProxyFilter for Quiet {
+            fn name(&self) -> &'static str {
+                "quiet"
+            }
+            fn evaluate(&self, _request: &FilterRequest) -> Decision {
+                Decision::Skip
+            }
+        }
+        for &rt in RegistryType::all() {
+            assert!(Quiet.reads_release_date(rt), "{rt}");
+            assert!(!BlocklistFilter::new(vec![]).reads_release_date(rt), "{rt}");
+            assert!(!NamespaceFilter::new(vec![]).reads_release_date(rt), "{rt}");
+        }
+    }
+
+    /// #1368: when `release_date_decides` says the date decides nothing, the chain's decision is
+    /// the same with any date as with none — for every order of a name rule, a release-age rule
+    /// and a filter that says nothing about dates, every mode, with and without a bypass.
+    #[test]
+    fn a_decision_made_without_the_date_is_the_decision_with_any_date() {
+        struct Quiet;
+        impl ProxyFilter for Quiet {
+            fn name(&self) -> &'static str {
+                "quiet"
+            }
+            fn evaluate(&self, _request: &FilterRequest) -> Decision {
+                Decision::Skip
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let make = |kind: usize| -> Box<dyn ProxyFilter> {
+            match kind {
+                0 => Box::new(BlocklistFilter::new(vec![BlocklistRule {
+                    registry: "*".to_string(),
+                    name: "evil*".to_string(),
+                    version: "*".to_string(),
+                    reason: "blocked".to_string(),
+                }])),
+                1 => Box::new(MinReleaseAgeFilter::new(3600, "1h")),
+                _ => Box::new(Quiet),
+            }
+        };
+        let orders: [&[usize]; 7] = [
+            &[0],
+            &[1],
+            &[0, 1],
+            &[1, 0],
+            &[2, 0],
+            &[0, 2, 1],
+            &[1, 2, 0],
+        ];
+        let mut decided_without_date = 0;
+        for order in orders {
+            for mode in [
+                CurationMode::Off,
+                CurationMode::Audit,
+                CurationMode::Enforce,
+            ] {
+                let mut engine = CurationEngine::new(CurationConfig {
+                    mode: mode.clone(),
+                    ..CurationConfig::default()
+                });
+                for &kind in order {
+                    engine.add_filter(make(kind));
+                }
+                for name in ["evil-pkg", "fine-pkg"] {
+                    for bypass in [false, true] {
+                        let request = |publish_date| FilterRequest {
+                            registry: RegistryType::Raw,
+                            upstream: None,
+                            name: name.to_string(),
+                            version: RequestVersion::Unspecified,
+                            integrity: None,
+                            bypass,
+                            publish_date,
+                        };
+                        let label = format!("{order:?} {mode:?} {name} bypass {bypass}");
+                        if engine.release_date_decides(&request(None)) {
+                            continue;
+                        }
+                        decided_without_date += 1;
+                        let without = engine.decide(&request(None)).decision;
+                        for date in [now, now - 7200, 0] {
+                            assert_eq!(
+                                engine.decide(&request(Some(date))).decision,
+                                without,
+                                "{label}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decided_without_date > 0, "the property was checked");
+        // The order decides: a name rule before the release-age rule decides without the date,
+        // after it, not.
+        let engine_with = |order: &[usize]| {
+            let mut engine = CurationEngine::new(CurationConfig {
+                mode: CurationMode::Enforce,
+                ..CurationConfig::default()
+            });
+            for &kind in order {
+                engine.add_filter(make(kind));
+            }
+            engine
+        };
+        let evil = FilterRequest {
+            registry: RegistryType::Raw,
+            upstream: None,
+            name: "evil-pkg".to_string(),
+            version: RequestVersion::Unspecified,
+            integrity: None,
+            bypass: false,
+            publish_date: None,
+        };
+        assert!(!engine_with(&[0, 1]).release_date_decides(&evil));
+        assert!(engine_with(&[1, 0]).release_date_decides(&evil));
+        assert!(engine_with(&[2, 0]).release_date_decides(&evil));
     }
 
     #[test]

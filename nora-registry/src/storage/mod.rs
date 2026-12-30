@@ -1,12 +1,18 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+pub mod answer;
 mod local;
 mod object;
 
-pub use local::LocalStorage;
+#[cfg(test)]
+pub(crate) use local::sync_faults;
 pub(crate) use local::NameTaken;
-pub use object::ObjectStorage;
+pub use local::{create_store_dir, LocalStorage};
+pub use object::{root_certificates, ObjectStorage};
+
+/// A certificate the S3 or GCS client trusts besides the system trust store (`[tls] ca_cert`).
+pub type RootCertificate = object_store::Certificate;
 
 use crate::metrics::{STORAGE_GET_BYTES, STORAGE_OPERATIONS, STORAGE_VERIFY_DURATION_SECONDS};
 use crate::validation::{listing_key, validate_storage_key, ValidationError};
@@ -49,6 +55,17 @@ pub struct FileMeta {
     pub modified: u64, // Unix timestamp
 }
 
+/// The objects under one prefix, each named by the key a read finds it under (#1172).
+#[derive(Debug, Default)]
+pub struct ListedAsRead {
+    /// Stored under the current encoding of their keys.
+    pub current: Vec<(String, FileMeta)>,
+    /// Stored under an older encoding that reads still fall back to — on S3, `@` spelled
+    /// `_at_` by NORA 0.9.2 and earlier (#534). `None` when the store holds no such form for
+    /// the prefix and was not asked.
+    pub older: Option<Vec<(String, FileMeta)>>,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("Network error: {0}")]
@@ -68,6 +85,65 @@ pub enum StorageError {
     /// (handlers map this to 5xx). See #582.
     #[error("Integrity violation: artifact failed hash-pin verification")]
     IntegrityViolation,
+
+    /// The object store did not answer within `[storage] answer_timeout_secs`, or a write was
+    /// refused because it has not answered since it last failed to (#1182).
+    #[error("Storage unavailable: {0}")]
+    Unavailable(#[from] answer::Unanswered),
+
+    /// A listing could not read part of what it walks — a directory, a directory entry or an
+    /// entry's metadata — so what it would return is not every key under the prefix. A listing
+    /// never answers in part. The message names no path, so an HTTP body built from it
+    /// shows none; [`StorageError::operator_detail`] names the directory for logs and the CLI.
+    #[error("Storage listing incomplete: a directory in the store could not be read ({kind})")]
+    ListIncomplete {
+        /// The directory or entry, relative to the store root (`.` for the root itself); for an
+        /// object store, the prefix listed.
+        dir: String,
+        kind: std::io::ErrorKind,
+        /// What an object store answered when its listing stopped before the last page; `None`
+        /// for a local store, whose directories `dir` names.
+        cause: Option<String>,
+    },
+
+    /// The store itself is not there to be read in full: its directory does not exist, is a
+    /// dangling link, is not a directory, or cannot be examined. An operation that stands for
+    /// "everything stored" (backup, migrate) refuses on it rather than take it for an empty
+    /// store. The message names no path; [`StorageError::operator_detail`] does.
+    #[error("Storage not found: the store directory is missing or not a directory ({kind})")]
+    StoreAbsent {
+        /// The store's path as configured.
+        path: String,
+        kind: std::io::ErrorKind,
+    },
+}
+
+impl StorageError {
+    /// The error as the operator reads it in a log or on the command line: for a listing that
+    /// could not read part of the store, the directory and what to do about it. Not for an
+    /// HTTP body, which names no path.
+    pub fn operator_detail(&self) -> String {
+        match self {
+            StorageError::ListIncomplete {
+                dir,
+                cause: Some(cause),
+                ..
+            } => format!(
+                "the listing of {dir} on the object store stopped before its last page \
+                 ({cause}); nothing of that listing is used"
+            ),
+            StorageError::ListIncomplete { dir, kind, .. } => format!(
+                "the store directory {dir} could not be read ({kind}); the whole store must be \
+                 readable by the user the service runs as. If it is lost+found or another \
+                 directory of the volume itself, move the store into a subdirectory of the volume"
+            ),
+            StorageError::StoreAbsent { path, kind } => format!(
+                "the store {path} is missing or not a directory ({kind}); check storage.path and \
+                 that its volume is mounted"
+            ),
+            other => other.to_string(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -92,6 +168,35 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+pub(crate) fn integrity_violation(key: &str, expected: &str, actual: &str) -> StorageError {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+    tracing::error!(
+        key = %key,
+        expected = %expected,
+        actual = %actual,
+        "INTEGRITY VIOLATION: refusing to serve tampered artifact"
+    );
+    StorageError::IntegrityViolation
+}
+
+/// Whether another NORA server is running on this storage, as a maintenance command run
+/// beside it can tell (#988). The command's deletions take its own publish locks, not the
+/// server's, so they are not serialized with that server's publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerPresence {
+    /// Another process holds a server's instance lock on this storage.
+    Running,
+    /// No other process holds one: no server is running, or only dead ones left their
+    /// staging behind. A server that started without a staging directory holds none and
+    /// reads as this too (its log says so at start).
+    NotRunning,
+    /// The backend cannot tell: an object store keeps no instance lock, and a local lock
+    /// that cannot be tested says nothing either way.
+    Unknown,
+}
+
 /// Outcome of [`Storage::repin`] — an operator integrity-recovery action (#601).
 #[derive(Debug, PartialEq, Eq)]
 pub enum RepinOutcome {
@@ -108,6 +213,26 @@ pub enum RepinOutcome {
     DiskMismatch { disk: String, expected: String },
 }
 
+/// Whether a store's conditional create is known to hold: an object written only when none is
+/// at its key, atomically against any other writer, and an error — never a write — when the store
+/// cannot tell whether one is there. Known for the local disk and AWS S3; any other store is
+/// `Unknown` with the reason, whatever a probe of it shows: a probe passes on a healthy store and
+/// says nothing of the same store under a fault (#1210).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalCreate {
+    Known,
+    Unknown(String),
+}
+
+/// What a conditional create ([`StorageBackend::put_if_absent`]) found at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Created {
+    /// Nothing was there: the object written is the one at the key.
+    New,
+    /// An object was there already, and was left as it is.
+    Existing,
+}
+
 /// Storage backend trait.
 ///
 /// Every backend owns the SHA-256 integrity pin of the artifacts it stores and
@@ -119,6 +244,45 @@ pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, pinned to `sha256`. Fails closed: a body whose
     /// pin cannot be recorded is reported as a failed write (#582/#604).
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()>;
+    /// Whether [`put_if_absent`](Self::put_if_absent) of this store is known to hold
+    /// ([`ConditionalCreate`]). A backend that does not say is `Unknown`.
+    fn conditional_create(&self) -> ConditionalCreate {
+        ConditionalCreate::Unknown(format!(
+            "the {} store is not one whose conditional create is known to hold",
+            self.backend_name()
+        ))
+    }
+    /// Store `data` under `key`, pinned to `sha256`, only if no object is at `key`: an existing
+    /// object is left as it is ([`Created::Existing`]). Once `New` is returned the object is
+    /// durable, as after [`sync_key`](Self::sync_key). A store without a conditional create
+    /// refuses.
+    async fn put_if_absent(&self, key: &str, _data: &[u8], _sha256: &str) -> Result<Created> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{}: this store has no conditional create", key),
+        )))
+    }
+    /// Store the file at `src` under `key`, pinned to `sha256`, only if no object is at `key`, as
+    /// [`put_if_absent`](Self::put_if_absent) does: an object that is there is left as it is
+    /// ([`Created::Existing`]) and no byte of `src` reaches it. Once `New` is returned the object
+    /// is durable. The local disk links the file under its name and holds no copy in memory; any
+    /// other store reads the file whole and creates the object from it. The caller removes `src`.
+    async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        sha256: &str,
+    ) -> Result<Created> {
+        let data = tokio::fs::read(src).await?;
+        self.put_if_absent(key, &data, sha256).await
+    }
+    /// Make the object at `key`, as it is now, survive a power loss: on the local disk its data
+    /// and every directory entry from it up to the store's root, which may have been written by
+    /// another process that has not made them durable yet. A no-op where a write the store
+    /// acknowledged is already durable (an object store).
+    async fn sync_key(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// Bytes plus the recorded pin, from ONE backend round-trip. `None` means
     /// the object carries no pin (open-world).
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)>;
@@ -127,6 +291,13 @@ pub trait StorageBackend: Send + Sync {
     async fn delete(&self, key: &str) -> Result<()>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
+    /// The size/mtime of exactly the object a listing names `key`, never of another physical
+    /// object a read would fall back to (an object store's pre-#534 `_at_` copy). `None` when
+    /// the store says it is absent or does not answer: for a caller that acts on an age, both
+    /// mean the age is unknown. Backends without such a fallback answer as [`stat`](Self::stat).
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        self.stat(key).await
+    }
     /// List keys under `prefix` together with their size/mtime.
     ///
     /// Returns the metadata the listing already carries instead of forcing a
@@ -144,7 +315,24 @@ pub trait StorageBackend: Send + Sync {
         }
         Ok(out)
     }
+    /// Every object under `prefix` with its size/mtime, each named by the key a read finds it
+    /// under — for a caller that looks keys up in the listing rather than stat each one (#1172).
+    /// Backends whose listing names are those keys use [`list_with_meta`](Self::list_with_meta).
+    async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        Ok(ListedAsRead {
+            current: self.list_with_meta(prefix).await?,
+            older: None,
+        })
+    }
     async fn health_check(&self) -> bool;
+    /// Whether the store itself is there to be read in full, for an operation that stands for
+    /// "everything stored" — a backup that replaces the last archive, a migration that fills a
+    /// destination. The local backend requires its directory to exist and be a directory (a
+    /// missing one, a dangling link, a file are refusals, not an empty store); backends
+    /// whose listing already fails on a missing store (an object store's bucket) answer Ok.
+    async fn require_present(&self) -> Result<()> {
+        Ok(())
+    }
     /// Total size of all stored artifacts in bytes
     async fn total_size(&self) -> u64;
     fn backend_name(&self) -> &'static str;
@@ -153,6 +341,9 @@ pub trait StorageBackend: Send + Sync {
     /// `health_check`, so a probe never waits on the store. No-op for backends whose
     /// `health_check` asks the store itself.
     async fn refresh_reachability(&self) {}
+    /// How long a read waits for the store's answer (`None`: as long as the client retries).
+    /// No-op for backends that do not wait on a remote store (#1182).
+    fn set_answer_timeout(&self, _limit: Option<std::time::Duration>) {}
     /// Refresh any cached size data. No-op for backends without caching. It may take as
     /// long as listing the whole store, and does not say whether the store answers.
     async fn refresh_total_size(&self) {}
@@ -160,6 +351,12 @@ pub trait StorageBackend: Send + Sync {
     /// instance's staging directory and removes what dead instances left there; a
     /// no-op for backends without local staging.
     async fn prepare(&self) {}
+    /// Whether another server is running on this storage (#988). The local backend tests
+    /// the instance lock each server holds on its staging directory from start to exit;
+    /// backends without one cannot tell.
+    async fn server_presence(&self) -> ServerPresence {
+        ServerPresence::Unknown
+    }
     /// Move or copy a file from `src` into storage under `key`, pinned to
     /// `sha256` when the caller computed one (streaming paths do; legacy
     /// callers that verified integrity separately pass `None`, leaving the
@@ -231,8 +428,17 @@ pub struct Storage {
     inner: Arc<dyn StorageBackend>,
 }
 
+/// Counts a streamed pin mismatch in the integrity-failure metric, as a buffered read counts it
+/// (registered with the verifying stream on the first storage built; GHSA-x5jx-6r5j-hjj9).
+fn count_streamed_mismatch() {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+}
+
 impl Storage {
     pub fn new_local(path: &str) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(LocalStorage::new(path)),
         }
@@ -245,7 +451,9 @@ impl Storage {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         virtual_hosted: bool,
+        roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new(
                 s3_url,
@@ -254,6 +462,7 @@ impl Storage {
                 access_key,
                 secret_key,
                 virtual_hosted,
+                roots,
             )),
         }
     }
@@ -262,12 +471,15 @@ impl Storage {
         bucket: &str,
         service_account_path: Option<&str>,
         base_url: Option<&str>,
+        roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new_gcs(
                 bucket,
                 service_account_path,
                 base_url,
+                roots,
             )),
         }
     }
@@ -277,6 +489,7 @@ impl Storage {
     /// driving GC's fail-closed "age unknown → keep and count" branch (#610).
     #[cfg(test)]
     pub(crate) fn from_backend(inner: Arc<dyn StorageBackend>) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self { inner }
     }
 
@@ -363,18 +576,7 @@ impl Storage {
             Ok(actual) if actual == expected => Ok((data, Some(expected))),
             // Genuine hash mismatch — tampering or at-rest corruption.
             // Fail-closed: never serve the tampered bytes (#582).
-            Ok(actual) => {
-                STORAGE_OPERATIONS
-                    .with_label_values(&["get", "integrity_fail"])
-                    .inc();
-                tracing::error!(
-                    key = %key,
-                    expected = %expected,
-                    actual = %actual,
-                    "INTEGRITY VIOLATION: refusing to serve tampered artifact"
-                );
-                Err(StorageError::IntegrityViolation)
-            }
+            Ok(actual) => Err(integrity_violation(key, &expected, &actual)),
             // Verification task itself panicked. We cannot prove the bytes are
             // intact, so fail closed too — a crashed verifier must not become an
             // integrity bypass (#582).
@@ -535,6 +737,38 @@ impl Storage {
             .collect())
     }
 
+    /// Every object under `prefix`, named by the key a read finds it under, see
+    /// [`StorageBackend::list_with_meta_as_read`], with the `.nora-` filter of
+    /// [`list`](Self::list). Each listing the store does counts as one `list_with_meta`.
+    pub async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        if !prefix.is_empty() {
+            validate_storage_key(listing_key(prefix))?;
+        }
+        let listed = match self.inner.list_with_meta_as_read(prefix).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                STORAGE_OPERATIONS
+                    .with_label_values(&["list_with_meta", "error"])
+                    .inc();
+                return Err(e);
+            }
+        };
+        let listings = if listed.older.is_some() { 2 } else { 1 };
+        STORAGE_OPERATIONS
+            .with_label_values(&["list_with_meta", "ok"])
+            .inc_by(listings);
+        let visible = |entries: Vec<(String, FileMeta)>| -> Vec<(String, FileMeta)> {
+            entries
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with(".nora-"))
+                .collect()
+        };
+        Ok(ListedAsRead {
+            current: visible(listed.current),
+            older: listed.older.map(visible),
+        })
+    }
+
     pub async fn stat(&self, key: &str) -> Option<FileMeta> {
         if validate_storage_key(key).is_err() {
             return None;
@@ -549,9 +783,29 @@ impl Storage {
         meta
     }
 
+    /// The size/mtime of exactly the listed object `key`, see [`StorageBackend::stat_exact`].
+    /// A modification time of 0 is no time: S3's client puts the Unix epoch in place of a
+    /// `Last-Modified` the answer lacks, so such an answer is `None`, as an unanswered one.
+    pub async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        if validate_storage_key(key).is_err() {
+            return None;
+        }
+        let meta = self.inner.stat_exact(key).await.filter(|m| m.modified > 0);
+        STORAGE_OPERATIONS
+            .with_label_values(&["stat", if meta.is_some() { "ok" } else { "miss" }])
+            .inc();
+        meta
+    }
+
     /// Startup housekeeping, see [`StorageBackend::prepare`].
     pub async fn prepare(&self) {
         self.inner.prepare().await
+    }
+
+    /// Whether another server is running on this storage, see
+    /// [`StorageBackend::server_presence`].
+    pub async fn server_presence(&self) -> ServerPresence {
+        self.inner.server_presence().await
     }
 
     pub async fn health_check(&self) -> bool {
@@ -564,6 +818,11 @@ impl Storage {
 
     pub fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
+    }
+
+    /// The store is there to be read in full, see [`StorageBackend::require_present`].
+    pub async fn require_present(&self) -> Result<()> {
+        self.inner.require_present().await
     }
 
     /// The recorded SHA-256 pin for a storage key, or `None` when the object
@@ -625,6 +884,11 @@ impl Storage {
         Ok(RepinOutcome::Updated { old, new: expected })
     }
 
+    /// See [`StorageBackend::set_answer_timeout`].
+    pub fn set_answer_timeout(&self, limit: Option<std::time::Duration>) {
+        self.inner.set_answer_timeout(limit);
+    }
+
     /// See [`StorageBackend::refresh_reachability`].
     pub async fn refresh_reachability(&self) {
         self.inner.refresh_reachability().await;
@@ -657,6 +921,52 @@ impl Storage {
                 Err(e)
             }
         }
+    }
+
+    /// Whether the store's conditional create is known to hold ([`ConditionalCreate`]).
+    pub fn conditional_create(&self) -> ConditionalCreate {
+        self.inner.conditional_create()
+    }
+
+    /// Store `data` under `key` only if no object is there ([`StorageBackend::put_if_absent`]),
+    /// pinned to its SHA-256.
+    pub async fn put_if_absent(&self, key: &str, data: &[u8]) -> Result<Created> {
+        validate_storage_key(key)?;
+        let hash = sha256_hex(data);
+        let result = self.inner.put_if_absent(key, data, &hash).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    /// Store the file at `src` under `key` only if no object is there
+    /// ([`StorageBackend::put_from_path_if_absent`]), pinned to `expected`: the file's SHA-256,
+    /// computed as it was staged.
+    pub async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        expected: &str,
+    ) -> Result<Created> {
+        validate_storage_key(key)?;
+        let expected = expected.to_ascii_lowercase();
+        let result = self
+            .inner
+            .put_from_path_if_absent(key, src, &expected)
+            .await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    /// Make the object at `key` durable as it is now ([`StorageBackend::sync_key`]).
+    pub async fn sync_key(&self, key: &str) -> Result<()> {
+        validate_storage_key(key)?;
+        self.inner.sync_key(key).await
     }
 
     /// Server-side copy of `src` to `dst` (see [`StorageBackend::copy`]).
@@ -745,7 +1055,7 @@ mod tests {
     /// The GCS wrapper constructs without credentials or network.
     #[test]
     fn test_new_gcs_wrapper() {
-        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"));
+        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"), &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -1181,6 +1491,43 @@ mod tests {
             count("pin", "error"),
             b_pin_err,
             "an unpinned key must never be recorded as pin/error"
+        );
+    }
+
+    /// #1172: each listing an as-read listing makes is a round-trip, counted as a
+    /// `list_with_meta` — one where the store keeps no older key form for the prefix, two where
+    /// it does — and a refused one is an error.
+    #[tokio::test]
+    async fn as_read_listings_are_counted() {
+        let count =
+            |op: &str, status: &str| STORAGE_OPERATIONS.with_label_values(&[op, status]).get();
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ok = count("list_with_meta", "ok");
+        let listed = storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_some(), "an S3 store keeps the older form");
+        assert!(
+            count("list_with_meta", "ok") >= ok + 2,
+            "both listings counted"
+        );
+
+        let listed = storage
+            .list_with_meta_as_read("npm/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_none(), "no `@`: no older form, not asked");
+
+        outage.fail_older_listings_of("npm/@scope/pkg/tarballs/");
+        let error = count("list_with_meta", "error");
+        assert!(storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .is_err());
+        assert!(
+            count("list_with_meta", "error") > error,
+            "refused: an error"
         );
     }
 
@@ -1692,11 +2039,16 @@ mod tests {
         "list",
         "list_internal",
         "list_with_meta",
+        "list_with_meta_as_read",
         "pin",
         "put",
         "put_from_path",
+        "put_from_path_if_absent",
+        "put_if_absent",
         "repin",
         "stat",
+        "stat_exact",
+        "sync_key",
     ];
 
     /// Every key- or prefix-taking wrapper method refuses an empty segment on both backends
@@ -1725,6 +2077,8 @@ mod tests {
                 let copy_from = refused(&s.copy(key, "raw/c", None).await);
                 let checks = [
                     ("put", refused(&s.put(key, b"x").await)),
+                    ("put_if_absent", refused(&s.put_if_absent(key, b"x").await)),
+                    ("sync_key", refused(&s.sync_key(key).await)),
                     ("get", refused(&s.get(key).await)),
                     ("get_verified", refused(&s.get_verified(key).await)),
                     ("get_reader", refused(&s.get_reader(key).await)),
@@ -1735,8 +2089,13 @@ mod tests {
                         "put_from_path",
                         refused(&s.put_from_path(key, &src_file, None).await),
                     ),
+                    (
+                        "put_from_path_if_absent",
+                        refused(&s.put_from_path_if_absent(key, &src_file, "00").await),
+                    ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),
+                    ("stat_exact", s.stat_exact(key).await.is_none()),
                     ("pin", s.pin(key).await.is_none()),
                 ];
                 for (method, ok) in checks {
@@ -1749,6 +2108,10 @@ mod tests {
                     ("list", s.list(prefix).await.is_err()),
                     ("list_internal", s.list_internal(prefix).await.is_err()),
                     ("list_with_meta", s.list_with_meta(prefix).await.is_err()),
+                    (
+                        "list_with_meta_as_read",
+                        s.list_with_meta_as_read(prefix).await.is_err(),
+                    ),
                 ];
                 for (method, ok) in checks {
                     assert!(ok, "{b} {method} {prefix}");

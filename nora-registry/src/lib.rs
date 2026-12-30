@@ -21,6 +21,7 @@
 )]
 //! NORA Registry — library interface for fuzzing and testing
 
+pub mod address_class;
 pub mod npm_links;
 pub mod pypi_files;
 pub mod upstream_rewrite;
@@ -74,6 +75,7 @@ pub mod npm_fuzz {
             package.as_deref(),
             crate::npm_links::Links::Served,
             &key_ok,
+            &|_: &str| false,
         )
         .map(|placed| placed.body)
         .map_err(|_| ())
@@ -281,6 +283,7 @@ mod one_implementation_tests {
     /// The modules of their own files this file declares: the code they hold is compiled once,
     /// for the server and the fuzz targets alike.
     const SHARED: &[&str] = &[
+        "address_class",
         "npm_links",
         "pypi_files",
         "upstream_rewrite",

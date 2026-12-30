@@ -24,8 +24,8 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Nora",
-        version = "1.4.3",
-        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, and CPAN",
+        version = "1.4.15",
+        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
     ),
@@ -52,6 +52,7 @@ use crate::AppState;
         (name = "rpm", description = "RPM (yum/dnf) Hosted & Pull-Through Repository API"),
         (name = "deb", description = "Debian (APT) Hosted & Pull-Through Repository API"),
         (name = "cpan", description = "CPAN (Perl Archive) Proxy API"),
+        (name = "composer", description = "Composer (PHP) Registry API"),
         (name = "hf", description = "Hugging Face Hub Pull-Through Proxy API (opt-in: NORA_HF_ENABLED=true)"),
         (name = "auth", description = "Authentication & API Tokens")
     ),
@@ -112,6 +113,7 @@ use crate::AppState;
         // NuGet
         crate::openapi::nuget_service_index,
         crate::openapi::nuget_download,
+        crate::openapi::nuget_push,
         // Pub (Dart/Flutter)
         crate::openapi::pub_package_list,
         crate::openapi::pub_archive_download,
@@ -120,6 +122,8 @@ use crate::AppState;
         crate::openapi::conan_recipe_file,
         // RPM (yum/dnf)
         crate::openapi::rpm_repomd,
+        crate::openapi::rpm_pinned_repomd,
+        crate::openapi::rpm_pinned_download,
         crate::openapi::rpm_upload,
         crate::openapi::rpm_download,
         crate::openapi::rpm_delete,
@@ -131,6 +135,8 @@ use crate::AppState;
         // Debian (APT)
         crate::openapi::deb_release,
         crate::openapi::deb_dist_release,
+        crate::openapi::deb_pinned_inrelease,
+        crate::openapi::deb_pinned_download,
         crate::openapi::deb_upload,
         crate::openapi::deb_download,
         crate::openapi::deb_delete,
@@ -139,6 +145,13 @@ use crate::AppState;
         // CPAN
         crate::openapi::cpan_index,
         crate::openapi::cpan_download,
+        // Composer (PHP)
+        crate::openapi::composer_root,
+        crate::openapi::composer_metadata,
+        crate::openapi::composer_dist,
+        crate::openapi::composer_advisories_get,
+        crate::openapi::composer_advisories_post,
+        crate::openapi::composer_upload,
         // Hugging Face
         crate::openapi::hf_models_api,
         crate::openapi::hf_resolve,
@@ -151,6 +164,7 @@ use crate::AppState;
         // Admin
         crate::openapi::admin_reindex,
         crate::openapi::admin_reload,
+        crate::openapi::admin_create_token,
     ),
     components(
         schemas(
@@ -166,6 +180,7 @@ use crate::AppState;
             DockerCatalog,
             DockerTags,
             TokenRequest,
+            AdminTokenRequest,
             MintedTokenResponse,
             TokenListResponse,
             TokenListItem,
@@ -245,6 +260,19 @@ pub struct TokenRequest {
     pub ttl_days: u32,
     /// Optional description
     pub description: Option<String>,
+}
+
+/// Body of `POST /api/v1/admin/tokens` (#746): an admin mints a token for any subject.
+#[derive(Deserialize, ToSchema)]
+pub struct AdminTokenRequest {
+    /// Subject the token is minted for (a service or user identity; no password is checked)
+    pub username: String,
+    /// Token TTL in days (default: 30)
+    pub ttl_days: Option<u64>,
+    /// Optional description
+    pub description: Option<String>,
+    /// Role of the token: read (default), write or admin
+    pub role: Option<String>,
 }
 
 fn default_ttl() -> u32 {
@@ -961,6 +989,31 @@ pub async fn nuget_service_index() {}
 )]
 pub async fn nuget_download() {}
 
+/// Push a NuGet package
+///
+/// `dotnet nuget push`: a multipart form whose one field is the `.nupkg`. Served only with
+/// `nuget.push = true`; the key of `-k` is read from `X-NuGet-ApiKey`, and without one the answer
+/// is 401 with a Basic challenge. The id and version are the package's `.nuspec`'s, and the id
+/// must be one NORA already hosts. `DELETE` and `POST` answer 405.
+#[utoipa::path(
+    put,
+    path = "/nuget/api/v2/package/",
+    tag = "nuget",
+    responses(
+        (status = 201, description = "Version recorded as these bytes"),
+        (status = 200, description = "Version already recorded as these same bytes"),
+        (status = 400, description = "Not a NuGet package, or not a multipart form"),
+        (status = 401, description = "No credentials, or a key NORA does not know"),
+        (status = 403, description = "No role that writes, an id NORA does not host, or one outside the caller's namespace scope"),
+        (status = 405, description = "DELETE or POST: a pushed version is never removed or replaced"),
+        (status = 408, description = "The package was not sent within `nuget.push_limits`"),
+        (status = 409, description = "Version already recorded as other bytes, which stay"),
+        (status = 413, description = "Package larger than `nuget.push_limits.max_size`"),
+        (status = 503, description = "Every push slot is taken (Retry-After), or the store failed")
+    )
+)]
+pub async fn nuget_push() {}
+
 // -------------------- Pub (Dart/Flutter) --------------------
 
 /// List or search pub packages
@@ -1045,12 +1098,54 @@ pub async fn conan_recipe_file() {}
         ("repo" = String, Path, description = "Repository name")
     ),
     responses(
-        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata"),
+        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata. For a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml (proxied repo only)")
+        )),
         (status = 404, description = "Repository not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn rpm_repomd() {}
+
+/// Proxied repo: repomd.xml as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml NORA served, 64 lowercase hex")
+    ),
+    responses(
+        (status = 200, description = "The kept repomd.xml, unchanged; every file it names is stored. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no repomd.xml with this sha256"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 502, description = "A file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_repomd() {}
+
+/// Proxied repo: any other path under a pinned repomd.xml
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/{path}",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or repodata path")
+    ),
+    responses(
+        (status = 200, description = "The answer of GET /rpm/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; repodata/repomd.xml.asc is always 404, no signature is kept by digest"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_download() {}
 
 /// Publish an .rpm package (repodata is regenerated server-side)
 #[utoipa::path(
@@ -1226,6 +1321,48 @@ pub async fn deb_release() {}
 )]
 pub async fn deb_dist_release() {}
 
+/// Proxied repo: InRelease as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/dists/{distribution}/InRelease",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
+        ("distribution" = String, Path, description = "Distribution (suite) name")
+    ),
+    responses(
+        (status = 200, description = "The kept InRelease, unchanged; no upstream request. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no InRelease with this sha256 at this path"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_inrelease() {}
+
+/// Proxied repo: any other path under a pinned InRelease
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/{path}",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or index path")
+    ),
+    responses(
+        (status = 200, description = "An index file the kept InRelease lists in its SHA256 section: the bytes with that sha256, Cache-Control: max-age=31536000, immutable. Any other path: the answer of GET /deb/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease"),
+        (status = 500, description = "The kept InRelease does not match its sha256"),
+        (status = 502, description = "A listed index file could not be fetched, did not match its sha256, or could not be stored"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_download() {}
+
 /// Publish a .deb package (indexes are regenerated server-side)
 #[utoipa::path(
     put,
@@ -1256,7 +1393,9 @@ pub async fn deb_upload() {}
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
-        (status = 200, description = "File content"),
+        (status = 200, description = "File content. For an InRelease of a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease of a proxied repo only)")
+        )),
         (status = 404, description = "File not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1342,6 +1481,140 @@ pub async fn cpan_index() {}
     ),
 )]
 pub async fn cpan_download() {}
+
+// -------------------- Composer (PHP) --------------------
+
+/// Composer repository root (`packages.json`), generated by NORA
+///
+/// Points Composer 2 at NORA's own `metadata-url` (`p2/%package%.json`) and security
+/// advisories API. With no upstream configured it also lists the hosted packages as
+/// `available-packages`.
+#[utoipa::path(
+    get,
+    path = "/composer/packages.json",
+    tag = "composer",
+    responses(
+        (status = 200, description = "Repository root", content_type = "application/json"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn composer_root() {}
+
+/// Composer package metadata (Composer 2 `p2` format)
+///
+/// Tagged versions at `{package}.json`, branch (dev) versions at `{package}~dev.json`. Every
+/// `dist.url` points at NORA. Honours `If-Modified-Since` (304).
+#[utoipa::path(
+    get,
+    path = "/composer/p2/{vendor}/{package}.json",
+    tag = "composer",
+    params(
+        ("vendor" = String, Path, description = "Vendor, lowercase"),
+        ("package" = String, Path, description = "Package, lowercase; append `~dev` for the branch versions")
+    ),
+    responses(
+        (status = 200, description = "Package metadata", content_type = "application/json"),
+        (status = 304, description = "Not modified since If-Modified-Since"),
+        (status = 400, description = "Invalid package name", body = ErrorResponse),
+        (status = 403, description = "Refused by curation"),
+        (status = 404, description = "Package not found"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 502, description = "Upstream unavailable")
+    )
+)]
+pub async fn composer_metadata() {}
+
+/// Download a Composer package archive (uploaded to NORA, or cached from an upstream)
+///
+/// A proxied archive is fetched only from the URL the upstream's metadata lists for this
+/// exact version and reference. Supports `Range`.
+#[utoipa::path(
+    get,
+    path = "/composer/dists/{vendor}/{package}/{version}/{reference}.{type}",
+    tag = "composer",
+    params(
+        ("vendor" = String, Path, description = "Vendor, lowercase"),
+        ("package" = String, Path, description = "Package, lowercase"),
+        ("version" = String, Path, description = "Version as the metadata names it"),
+        ("reference" = String, Path, description = "Source reference (commit) the archive was built from"),
+        ("type" = String, Path, description = "Archive type, `zip`")
+    ),
+    responses(
+        (status = 200, description = "Archive", content_type = "application/zip"),
+        (status = 206, description = "Range of the archive"),
+        (status = 400, description = "Invalid archive path", body = ErrorResponse),
+        (status = 403, description = "Refused by curation"),
+        (status = 404, description = "Archive not found"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 502, description = "Upstream unavailable")
+    )
+)]
+pub async fn composer_dist() {}
+
+/// Security advisories for `composer audit` (GET)
+///
+/// Forwarded to the upstream's advisories API. Hosted and internal package names are never
+/// forwarded; with no advisories API upstream the answer is an empty `advisories` object.
+#[utoipa::path(
+    get,
+    path = "/composer/api/security-advisories/",
+    tag = "composer",
+    params(
+        ("packages[]" = Vec<String>, Query, description = "Package names, `vendor/name`"),
+        ("updatedSince" = Option<i64>, Query, description = "Only advisories updated since this Unix time")
+    ),
+    responses(
+        (status = 200, description = "Advisories by package", content_type = "application/json"),
+        (status = 400, description = "Unreadable query", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 502, description = "Upstream unavailable")
+    )
+)]
+pub async fn composer_advisories_get() {}
+
+/// Security advisories for `composer audit` (POST)
+///
+/// The same query as the GET, as an `application/x-www-form-urlencoded` body
+/// (`packages[]=vendor/name`), which is how Composer sends it.
+#[utoipa::path(
+    post,
+    path = "/composer/api/security-advisories/",
+    tag = "composer",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded", description = "`packages[]=vendor/name` pairs, optionally `updatedSince`"),
+    responses(
+        (status = 200, description = "Advisories by package", content_type = "application/json"),
+        (status = 400, description = "Unreadable query", body = ErrorResponse),
+        (status = 413, description = "Query too large"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 502, description = "Upstream unavailable")
+    )
+)]
+pub async fn composer_advisories_post() {}
+
+/// Upload a Composer package version (zip archive as the request body)
+///
+/// `composer.json` is read from the zip root or its single top-level directory; its `name`
+/// must match the path, and its `version`, when present, the path's. A version is immutable.
+/// Branch (dev) versions cannot be uploaded.
+#[utoipa::path(
+    put,
+    path = "/composer/packages/upload/{vendor}/{package}/{version}",
+    tag = "composer",
+    params(
+        ("vendor" = String, Path, description = "Vendor, lowercase"),
+        ("package" = String, Path, description = "Package, lowercase"),
+        ("version" = String, Path, description = "Release version, such as `1.0.0`")
+    ),
+    request_body(content_type = "application/zip", description = "The package as a zip archive"),
+    responses(
+        (status = 201, description = "Version stored; JSON with `name`, `version` and `dist` (`type`, `url`, `shasum`)", content_type = "application/json"),
+        (status = 400, description = "Invalid name, version or archive, `composer.json` name or version mismatch, or a dev version", body = ErrorResponse),
+        (status = 403, description = "Outside the token's namespace scope"),
+        (status = 409, description = "Version already exists", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn composer_upload() {}
 
 // -------------------- Hugging Face --------------------
 
@@ -1456,10 +1729,33 @@ pub async fn list_tokens() {}
         (status = 401, description = "Invalid credentials", body = ErrorResponse),
         (status = 404, description = "Token not found", body = ErrorResponse),
         (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn revoke_token() {}
+
+/// Mint an API token of any role (admin only)
+///
+/// Requires an `Admin`-role token; a namespace-scoped identity is refused, since the minted
+/// token is not namespace-scoped (#746).
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/tokens",
+    tag = "admin",
+    request_body = AdminTokenRequest,
+    responses(
+        (status = 200, description = "Token created", body = MintedTokenResponse),
+        (status = 400, description = "Invalid role or ttl_days"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Not an admin, a namespace-scoped identity, or an expired credential"),
+        (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 503, description = "Token storage not configured")
+    )
+)]
+pub async fn admin_create_token() {}
 
 /// Trigger an in-memory index rebuild from storage (admin only)
 ///
@@ -1602,6 +1898,47 @@ pub fn routes() -> Router<AppState> {
 mod tests {
     use super::{ApiDoc, MintedTokenResponse};
     use utoipa::OpenApi;
+
+    /// #1348: what a token route answers to a body it cannot read is in the spec. Each route is
+    /// sent `{}` as JSON, with auth off and with auth on and no credentials; every status it
+    /// answers must be one the spec lists for that path and method (a client generated from the
+    /// spec handles only those).
+    #[tokio::test]
+    async fn a_token_route_answers_only_documented_codes() {
+        use crate::test_helpers::{
+            create_test_context, create_test_context_with_auth, send_with_headers,
+        };
+        use axum::http::Method;
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize openapi");
+        let mut wrong = Vec::new();
+        for (label, ctx) in [
+            ("auth off", create_test_context()),
+            (
+                "auth on",
+                create_test_context_with_auth(&[("admin", "secret")]),
+            ),
+        ] {
+            for path in ["/api/tokens", "/api/tokens/revoke", "/api/v1/admin/tokens"] {
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::POST,
+                    path,
+                    vec![("Content-Type", "application/json")],
+                    "{}",
+                )
+                .await;
+                let code = resp.status().as_u16().to_string();
+                let documented = doc["paths"][path]["post"]["responses"].get(&code).is_some();
+                if !documented {
+                    wrong.push(format!(
+                        "{label}: POST {path} {{}} -> {code}, not in the spec"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// Swagger UI comes from the files in `ui/static/swagger-ui/`, embedded in the binary,
     /// as `utoipa-swagger-ui` served them before: `/api-docs` redirects to the page, each

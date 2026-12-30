@@ -281,7 +281,7 @@ async fn compact_index(
             let storage = state.storage.clone();
             let key_clone = storage_key.clone();
             let body = cached.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("gems", async move {
                 let _ = storage.put(&key_clone, &body).await;
             });
             with_text(cached.to_vec())
@@ -304,7 +304,7 @@ async fn compact_index(
             let storage = state.storage.clone();
             let key_clone = storage_key.clone();
             let raw_for_cache = raw.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("gems", async move {
                 if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                     tracing::warn!(key = %key_clone, error = ?e, "gems proxy: failed to cache compact index");
                     return;
@@ -359,7 +359,7 @@ async fn compact_index(
 /// Best-effort per-version `created_at` from the RubyGems API (the compact index
 /// has no dates). Any failure → `None` (quarantine falls back to NORA's clock).
 async fn fetch_gems_date(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     proxy: &str,
     name: &str,
     version: &str,
@@ -1874,6 +1874,7 @@ mod integration_tests {
             &Validators {
                 etag: Some("\"v1\"".to_string()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -2036,7 +2037,7 @@ mod platform_gem_curation {
             ])))
             .mount(&upstream)
             .await;
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let date = |platform| {
             let (client, uri) = (client.clone(), upstream.uri());
             async move { fetch_gems_date(&client, &uri, "nokogiri", "1.13.0", platform, 5).await }
@@ -2691,7 +2692,7 @@ mod gem_file_every_reading_counts {
         use crate::digest_quarantine::QuarantineMode;
         use wiremock::matchers::path;
         let upstream = MockServer::start().await;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::datetime::UtcTime::now().rfc3339();
         let old = "2020-01-01T00:00:00.000Z";
         let versions = [
             (

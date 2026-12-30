@@ -20,9 +20,10 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | RubyGems | ✅ | ❌ | `rubygems.org` | proxy only — `gem push` not implemented |
 | Terraform | ✅ | — | `registry.terraform.io` | proxy only; client configuration notes in COMPAT.md |
 | Ansible Galaxy | ✅ | ❌ | `galaxy.ansible.com` | proxy only — `ansible-galaxy collection publish` not implemented |
-| NuGet | ✅ | ❌ | `api.nuget.org` | proxy only — `dotnet nuget push` not implemented |
+| NuGet | ✅ | ✅ | `api.nuget.org` | proxy; hosted ids by `nora import`, and by `dotnet nuget push` when `nuget.push` is on (off by default, needs auth) |
 | Pub (Dart/Flutter) | ✅ | ❌ | `pub.dev` | proxy only — `dart pub publish` not implemented |
 | CPAN | ✅ | — | `www.cpan.org` | proxy only |
+| Composer (PHP) | ✅ | ✅ | `repo.packagist.org` | hosted + proxy; Composer 2 only; off by default (`NORA_COMPOSER_ENABLED=true`, included in `all`); `composer audit` forwarded to the upstream |
 | Conan (C/C++) | ✅ | ❌ | `center2.conan.io` | proxy only (Conan 2 clients) |
 | RPM (yum/dnf) | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[rpm.proxies]` / `NORA_RPM_PROXIES` (off by default); auto-generates `repodata/` |
 | Debian/APT | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[deb.proxies]` / `NORA_DEB_PROXIES` (off by default); flat & structured layouts; auto-generates `Packages`/`Release`/`InRelease` |
@@ -52,6 +53,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Namespaced `{ns}/{name}` | * | Full | Two-level paths |
 | Deep paths `a/b/c/name` | * | — | Max 2-level (`org/image`) |
 | Token auth (Bearer) | — | Full | WWW-Authenticate challenge |
+| Token service `/api/docker/token` | GET, POST | Full | Under `docker_anon_pull`: the anonymous ping and every 401 on `/v2/` name it (Bearer). No credentials → a pull token; credentials as Basic or an OAuth2 `password` grant (containerd) → a token for that user and role; a wrong password → 401, so `docker login` checks it. Checked with docker 29, dockerd 27 as `registry-mirrors`, skopeo 1.4, podman 6.1 and containerd 1.7: login, push with credentials, anonymous pull, mirror pull. (#1226) |
 | Cross-repo blob mount | POST | — | Not implemented |
 | Referrers API | GET | — | OCI 1.1 referrers |
 
@@ -87,6 +89,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Tarball on another host (redirect) | Full | A tarball is fetched only for a version the upstream's packument lists (else 404, no tarball request). Redirects are followed to any http(s) host, at most 10 for the whole chain and within one `npm.proxy_timeout`; the upstream's credentials go only to its own origin, never past a hop that left it. An 11th redirect answers 502. Works with registries that serve tarballs from a storage host (GitHub Packages). |
 | Scoped upstream (`npm.proxies` with a scope) | Full | Metadata is read from the upstream's own origin only: a packument redirect to another origin answers 502. |
 | Tarball URL rewriting | Full | Points to NORA, not upstream |
+| Store moved to another address | Partial | Tarball links follow the address that serves them, for a version whose tarball is in the store. A version whose tarball is not there stays out of the packument while the upstream is down, as no tarball can be fetched for it. |
 | Publish (`npm publish`) | Full | Immutable versions |
 | Unpublish | — | Immutable; use quarantine/blocklist to disable a version |
 | Dist-tags (`latest`, `next`) | Partial | Read from metadata, no explicit management |
@@ -198,12 +201,31 @@ NORA serves both Terraform protocols against the same upstream: the **Registry P
 | Service discovery (`.well-known/terraform.json`) | Full | Registry protocol; points to NORA |
 | Provider versions list | Full | TTL-cached |
 | Provider download metadata | Full | `download_url` rewritten to NORA |
-| Provider binary download | Full | Immutable cache |
+| Provider binary download | Full | Immutable cache. Fetched from where the upstream's download metadata says, also when that metadata is not stored yet (cold cache, another replica): checked with terraform 1.16.5 for providers on GitHub releases (#1150) |
 | Module versions list | Full | TTL-cached |
-| Module download | Full | `X-Terraform-Get` header pass-through |
+| Module download | Full | `X-Terraform-Get` header pass-through; an archive source asked for before its address is stored is resolved from the upstream again (#1150) |
 | **Network mirror — `index.json`** | Full | Mirror protocol; list versions (#801) |
 | **Network mirror — `{version}.json`** | Full | Mirror protocol; archives via NORA + `zh:` hash (#801) |
 | Provider publish | — | Proxy-only (read) |
+
+**When the upstream does not answer** (#1230): metadata whose stored copy is past `metadata_ttl`
+is asked of the upstream once, for at most `revalidate_timeout`. When the upstream has not answered
+by then, has failed, or its circuit breaker is open, the stored copy is served with
+`X-Nora-Stale: true` and `Cache-Control: public, max-age=0, must-revalidate`, logged as a warning
+and counted in `nora_proxy_stale_served_total`. With `trust_upstream_dates` on, the release-date
+query to registry.terraform.io shares the same time with the revalidation. A stored copy that is not
+JSON is no fallback: it is never served. Terraform waits 10 s for each network mirror request
+(measured with Terraform 1.9.8), so the 5 s default keeps `terraform init` working on a warm cache
+while the upstream is down. Metadata with no stored copy waits the full `proxy_timeout`, is asked
+twice, and then answers 502 (503 with `Retry-After` while the breaker is open). A stored provider
+archive is served without asking the upstream.
+
+| Setting | Env | Default | Meaning |
+|---------|-----|---------|---------|
+| `proxy_timeout` | `NORA_TF_PROXY_TIMEOUT` | `30` | Seconds per upstream metadata request with no stored copy |
+| `metadata_ttl` | `NORA_TF_METADATA_TTL` | `300` | Seconds a stored copy is served without asking the upstream |
+| `serve_stale` | `NORA_TF_SERVE_STALE` | `true` | Serve the stored copy when the upstream fails |
+| `revalidate_timeout` | `NORA_TF_REVALIDATE_TIMEOUT` | `5` | Seconds to wait for the upstream when a stored copy is there to serve (`proxy_timeout`, if lower); must not be 0 |
 
 Client (network mirror — Terraform requires an `https:` URL, trailing slash):
 `provider_installation { network_mirror { url = "https://nora.example.com/terraform/" } }`
@@ -243,12 +265,13 @@ Caching proxy for api.nuget.org. Service index URLs are rewritten to point throu
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Service index (`/v3/index.json`) | Full | `@id` URLs rewritten to NORA |
-| Registration index | Full | TTL-cached |
+| Registration index | Full | TTL-cached. Advertised as `RegistrationsBaseUrl/3.6.0`, the gzip-compressed registration resource, so every answer is gzip-encoded (`Content-Encoding: gzip`), also to `Accept-Encoding: identity` — as api.nuget.org answers its `registration5-gz-semver2` (#1390). NuGet clients read it; a plain HTTP client needs `curl --compressed` or another gzip-aware reader |
 | Version list (flat container) | Full | TTL-cached |
-| `.nupkg` download | Full | Immutable cache |
+| `.nupkg` download | Full | Immutable cache. An upstream `429` for a package NORA holds no copy of is answered `429` with `Retry-After` — what is left of the upstream's window — and the upstream is not asked again until then, the registration read for a release date included; `dotnet restore` (SDK 8.0, 9.0) retries a `429`, while a `404` fails it at once. `nuget.upstream_429_retryable = false` (`NORA_NUGET_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | `.nuspec` download | Full | Immutable cache |
-| Package push | — | Proxy-only (read) |
-| Search | — | Not implemented |
+| Package push (`dotnet nuget push`) | Partial | Off by default (`NORA_NUGET_PUSH=true`); needs `auth.enabled` and a local or AWS S3 store. Only ids NORA hosts (`nuget.hosted_ids` or an import). The key of `-k` is an API token with a role that writes; Basic credentials from `nuget.config` work too. A new version 201, the same bytes again 200, other bytes under a pushed version 409; no key 401, a read-only token 403. Checked with dotnet SDK 6.0, 7.0, 8.0 and 9.0: push, `--skip-duplicate`, and restore of the pushed version as the same bytes (#1210). `dotnet nuget delete` and unlist are 405: a pushed version is not removed or replaced. nuget.exe not checked |
+| Search (`/v3/query`) | Full | Proxied to the upstream, local results from the cache when it is unreachable. Listed as `SearchQueryService`, `/3.0.0-beta` and `/3.0.0-rc`; checked with `dotnet package search` (SDK 10.0.404) (#1215). No `packageType` filter (`/3.5.0` not listed) |
+| Autocomplete (`/v3/autocomplete`) | Full | Listed as `SearchAutocompleteService`, `/3.0.0-beta` and `/3.0.0-rc` |
 
 Client: `dotnet nuget add source http://nora:4000/nuget/v3/index.json -n nora`
 
@@ -317,14 +340,47 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 | Public key (`repodata/repomd.xml.key`) | Full | Armored, for `gpgkey=`; key auto-generated at first boot |
 | Package signatures (`gpgcheck=1`) | — | Packages are stored as uploaded; NORA signs metadata, not packages |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages and synced modules/comps/updateinfo documents, rebuilds + re-signs repodata |
-| Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. Proxy repos are never reindexed, so upstream `modules`/`group_gz`/`updateinfo` entries survive |
+| Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. Proxy repos are never reindexed, so upstream `modules`/`group_gz`/`updateinfo` entries survive. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
+| Pinned repo state (proxied repo) | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `repomd.xml` with that sha256. See below |
 | sqlite metadata (`*_db`) | — | XML metadata only (all modern dnf/yum versions) |
 | Delta RPMs (`prestodelta`) | — | Not generated |
 | Module metadata (`modules.yaml`) | Full | Hosted: `PUT {repo}/-/metadata/modules` (raw or gzip; repomd entry `type="modules"` is generated and survives reindexes), or let a reposync copy the upstream `modules` document into `repodata/` — reindex adopts it into `.nora-aux/` before pruning. Proxied: the upstream's `modules` entry is passed through and cached like the other repodata files, and `nora mirror rpm` warms it |
 | Group/comps metadata | Full | Hosted: `PUT {repo}/-/metadata/comps` or a synced `comps*.xml`/`group*.xml` (repomd `type="group_gz"`). Proxied: passed through |
 | Updateinfo/errata | Full | Hosted: `PUT {repo}/-/metadata/updateinfo` or a synced `updateinfo.xml` (repomd `type="updateinfo"`). Proxied: passed through |
 | Auxiliary metadata delete/list | Full | `DELETE {repo}/-/metadata/{kind}`, `GET {repo}/-/metadata`; rebuilding and pruning repodata never removes the stored documents |
+
+Pinned repo state (proxied repos only). Each `repodata/repomd.xml` NORA serves for a
+proxied repo is kept by its sha256, and a repodata file whose name starts with its own
+sha256 is read from the store with no upstream request. A client that pins a repo state:
+
+1. Gets `/rpm/{repo}/repodata/repomd.xml`. The answer names the pinned path in
+   `Content-Location: /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml` when NORA kept that
+   copy (or computes the sha256 of the body itself).
+2. Uses `baseurl=http://nora:4000/rpm/{repo}/@sha256:{digest}/`.
+
+`GET /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml`:
+
+- `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
+  file this index names is stored; a missing one was fetched from the upstream and stored first.
+- `404`: NORA never served a `repomd.xml` with this sha256.
+- `502`: a file the index names could not be fetched or stored (an upstream `404` too). The
+  files stored before the failure stay, so the next request goes on from there. Also `502`,
+  with nothing fetched: the index is not one well-formed XML document with a `repomd` root, an
+  element in it has an `xml:base`, or one of its `<location>` elements has no `href` or names a
+  package or a file outside `repodata/`.
+
+Every other path under the pin is the answer of the same path without it.
+`HEAD` of the pinned index answers from the store and fetches nothing. Limits:
+
+- No signature is kept by digest: `repodata/repomd.xml.asc` under a pin is `404`, so
+  `repo_gpgcheck` cannot be used with a pin.
+- A repodata file without a sha256 name resolves to the current copy.
+- A package that was never pulled before the upstream removed it is `404`.
+- A pin holds what NORA has stored. The files a pinned index names are fetched on the first
+  request for it, so ask for the pinned index soon after NORA served it: a file the upstream
+  has since removed and NORA never stored is `502`.
+- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage (#1412).
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 
@@ -391,10 +447,52 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 | `InRelease` (clearsigned) / `Release.gpg` (detached) | Full | Signed on every regeneration (per distribution in the structured layout); verify via `signed-by` |
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
-| by-hash | — | Not generated; index files are served `Cache-Control: no-cache` |
+| by-hash | — | Not generated for a hosted repo; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
-| Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]` |
+| Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
+| Pinned repo state (proxied repo) | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `InRelease` with that sha256. See below |
+
+Pinned repo state (proxied repos only). Each `InRelease` NORA serves for a proxied repo is
+kept by its sha256 and its path, and an index file named `by-hash/{algorithm}/{hash}` is read
+from the store with no upstream request; under `SHA256`, fetched bytes that do not match the
+name are `502` and not stored. A client that pins a repo state:
+
+1. Gets `/deb/{repo}/dists/{suite}/InRelease` (`/deb/{repo}/InRelease` for a flat repo). The
+   answer names the pinned path in
+   `Content-Location: /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease` when NORA kept
+   that copy (or computes the sha256 of the body itself).
+2. Uses `deb http://nora:4000/deb/{repo}/@sha256:{digest} {suite} main` (flat:
+   `deb http://nora:4000/deb/{repo}/@sha256:{digest} ./`).
+
+`GET /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease`:
+
+- `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. No
+  upstream request.
+- `404`: NORA never served an `InRelease` with this sha256 at this path.
+- `500`: the kept copy does not match its sha256.
+
+An index file that the kept `InRelease` lists in its `SHA256` section is served with the
+listed sha256, never other bytes: from the stored `by-hash/SHA256/{sha256}` copy, else from the
+stored current copy when it still matches, else from the upstream (at `by-hash/SHA256/{sha256}`
+when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed name). Bytes that do not
+match are `502` and not stored. Every other path under the pin is the answer of the same path
+without it. `HEAD` of the pinned `InRelease` and of a listed file answers from the store and
+fetches nothing. Limits:
+
+- No detached signature is kept by digest: `Release` and `Release.gpg` beside the `InRelease`
+  are `404` under a pin;
+  apt uses `InRelease`.
+- Only the signed part of the kept `InRelease` lists files. A file it lists twice with two
+  different sha256 is `502`.
+- A package under a pin is the package of the same path, not checked against the kept
+  `InRelease`: apt checks it against the pinned `Packages` index.
+- A listed index file that NORA never stored and the upstream no longer has is `502`.
+- A package that was never pulled before the upstream removed it is `404`.
+- A pin holds what NORA has stored. A listed index file is fetched the first time it is asked
+  for, so a client that pins a state reads it soon after NORA served the `InRelease`.
+- Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
+  eviction leaves by-hash files.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`
 
@@ -441,6 +539,116 @@ Client:
 ```bash
 cpanm --from http://nora:4000/cpan Module::Name
 ```
+
+## Composer (PHP)
+
+Hosted packages and a pull-through cache of Composer repositories (Packagist by default), for
+Composer 2. Off by default: `[composer] enabled = true` (`NORA_COMPOSER_ENABLED=true`, or
+`composer` in `NORA_REGISTRIES_ENABLE`); `NORA_REGISTRIES_ENABLE=all` includes it. The design is
+in [the Composer registry design](docs/design/2026-11-12-composer-registry-design.md).
+Measured with Composer 2.2.6 and 2.11.2 (`composer audit` with 2.11.2; 2.2.6 has no `audit`), on
+local storage and S3: install through the proxy with archives on another host, a second install
+from an empty client cache, a hosted upload and install, `audit` reporting a known advisory, and,
+under a minimum release age, a young release (one with only a git source included) not installed.
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Repository root (`/composer/packages.json`) | Full | Generated by NORA: `metadata-url` and the `security-advisories` `api-url` name NORA. With no upstream configured it also lists the hosted packages (`available-packages`) |
+| Package metadata (`p2/{vendor}/{package}.json`, `…~dev.json`) | Full | Tagged versions and branch versions in separate files, as Composer asks for them; `Last-Modified` and `ETag` describe the document NORA serves (dated no earlier than the configuration that shapes it, so a restart or a curation reload makes clients fetch it once more); a matching `If-Modified-Since` or `If-None-Match` answers 304; with several upstreams, a 404 only when every one said so (502 when one failed) |
+| Archive download (`dists/{vendor}/{package}/{version}/{reference}.{type}`) | Full | Hosted or cached; `Range` supported (206) |
+| Security advisories (`GET`/`POST /composer/api/security-advisories/`) | Full | `composer audit`: forwarded to the upstream's advisories API (Packagist: `packagist.org/api/security-advisories/`); a hosted or internal name is never forwarded; at most 1000 distinct names per query (413 above; Composer sends 500 at a time); an upstream whose `packages.json` cannot be read, or is not a repository root, answers 502, never an empty result, as does one that offers advisories in its metadata only (no `api-url`); a query looks up only the names it asks about, whatever the registry holds; anonymous-read eligible, as `npm audit` is |
+| Publish (`PUT /composer/packages/upload/{vendor}/{package}/{version}`) | Full | The zip is the request body; versions are immutable (409); a 201 means the version is listed — when the listing cannot be stored the upload fails (500) and can be retried; when the store cannot confirm whether it was stored, 503 and the version is kept (a retry may get 409) |
+| Branch (dev) versions on publish | — | Refused (400): upload a tagged release |
+| Delete or unpublish a version | — | Not implemented |
+| Composer 1 (`providers` API) | — | Composer 2 (`metadata-url`, `p2/`) only |
+| Search and package list endpoints | — | Not implemented |
+
+Client configuration (`composer.json`):
+
+```json
+{
+  "repositories": [
+    { "type": "composer", "url": "http://nora:4000/composer" },
+    { "packagist.org": false }
+  ]
+}
+```
+
+With authentication on: `composer config --global http-basic.nora.example <user> <token>` (the key
+is the repository's host). `"config": { "secure-http": false }` is for a plain-http test setup only.
+Publish:
+
+```bash
+curl -u user:token -X PUT --data-binary @pkg.zip \
+  https://nora.example/composer/packages/upload/acme/greeter/1.0.0
+```
+
+`composer.json` is read from the zip root or its single top-level directory, as Composer reads an
+archive; its `name` must be the path's `vendor/package`, and its `version`, when it has one, the
+path's version. `v1.0` and `1.0.0` are the same version. NORA computes the `dist.shasum` (sha1).
+A write is refused (403) outside the token's OIDC `namespace_scope`, checked on `vendor/package`.
+Zip64 archives are not accepted.
+
+Configuration, `[composer]` / `NORA_COMPOSER_*`:
+
+| Setting | Variable | Default | Notes |
+|---------|----------|---------|-------|
+| `enabled` | `NORA_COMPOSER_ENABLED` | `false` | Opt-in; `all` includes it |
+| `proxy` | `NORA_COMPOSER_PROXY` | `https://repo.packagist.org` | Upstream Composer repository; empty serves hosted packages only |
+| `proxy_auth` | `NORA_COMPOSER_PROXY_AUTH` | — | `user:pass`, HTTP Basic, sent only to that upstream's origin |
+| `proxies` | `NORA_COMPOSER_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); the first that has a package serves it; replaces `proxy` |
+| `proxy_timeout` | `NORA_COMPOSER_PROXY_TIMEOUT` | `30` | Seconds |
+| `metadata_ttl` | `NORA_COMPOSER_METADATA_TTL` | `300` | Seconds a cached upstream document is served before it is revalidated |
+| `serve_stale` | `NORA_COMPOSER_SERVE_STALE` | `true` | Serve the cached document when the upstream fails |
+| `revalidate` | `NORA_COMPOSER_REVALIDATE` | `true` | Conditional requests (`ETag`, `Last-Modified`) for a stale document |
+| `github_token` | `NORA_COMPOSER_GITHUB_TOKEN` | — | See below |
+| `keep_source` | `NORA_COMPOSER_KEEP_SOURCE` | `true` | See below |
+
+### Proxy cache and freshness
+
+- NORA reads each upstream's `metadata-url` and advisories `api-url` from its `packages.json` (kept for
+  `metadata_ttl`); without a `metadata-url` it asks `{upstream}/p2/%package%.json`.
+- A package's `p2` document is cached as the upstream sent it and served with every `dist.url`
+  rewritten to NORA and `dist.mirrors` dropped; the minified (`composer/2.0`) form is kept.
+- An archive is fetched only from the URL the cached upstream metadata lists for that exact version
+  and reference, so NORA is not an open proxy. It is cached permanently with a `.sha256` sidecar.
+  The upstream's `dist.shasum` (sha1), when it gives one, is verified. Redirects are followed (at
+  most 10); credentials never cross origins. Digest quarantine applies.
+- Packagist points to archives on `api.github.com` (`…/zipball/…`), which allows an anonymous client
+  60 requests an hour. `github_token` is sent as a Bearer token to `https://api.github.com` only,
+  and never past a redirect off it.
+- Composer falls back to cloning a version's `source` when a `dist` download fails, a download
+  refused by curation included. With curation on, a proxied document lists only versions NORA serves
+  an archive of, and none with a `source`, whatever `keep_source` says: NORA is the only way to
+  install them. Without curation, `keep_source = false` lists a version NORA serves an archive of
+  without its `source`.
+- Storage: `composer/p2/{vendor}/{package}[~dev].json` (with `.meta` validators and `.origin`),
+  `composer/dists/{vendor}/{package}/{version}/{reference}.{type}` (with `.sha256`),
+  `composer/roots/{hash}.json`; uploaded packages under `composer/hosted/{vendor}/{package}/`
+  (`versions/{normalized}.json`, `dists/{normalized}.zip` with `.sha256`, `p2.json`).
+
+### Hosted packages and curation
+
+- A package with any uploaded version is served only from its uploaded versions, never merged with an
+  upstream's: a published name cannot be taken over by a package of the same name upstream.
+- Namespace isolation: a name under `curation.internal_namespaces` (such as `acme/*`) is never asked
+  of an upstream. What NORA cached of it before it became internal is still served from the cache;
+  without a cached copy it is refused (403).
+- Curation (`[curation.composer]`: `min_release_age`, `quarantine`, `quarantine_ttl`;
+  `NORA_CURATION_COMPOSER_*`) judges a package by `vendor/package`, compared in lower case:
+  blocklist and allowlist, minimum release age — from the version's `time` with
+  `server.trust_upstream_dates = true`, otherwise from when NORA first saw the version listed
+  (revalidating the metadata does not restart it) — and integrity pins.
+- The web UI lists the packages NORA holds an archive of and, per package, its versions with the
+  source of each (hosted or cached).
+
+**Limitations (this release):**
+- **Composer 1** (`providers`), **search** and package list endpoints are not served.
+- **No `nora mirror`, `nora import` or retention** for Composer.
+- **VCS sources**: only `dist` archives are served; a proxied version's `source` is listed as the
+  upstream gives it, unless `keep_source = false`; with curation on, never, and a version with no
+  archive NORA serves is not listed.
+- **Dev versions** cannot be uploaded; **versions cannot be deleted**.
 
 ## Hugging Face Hub
 

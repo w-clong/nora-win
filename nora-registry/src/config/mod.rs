@@ -72,12 +72,8 @@ pub enum ConfigLoadError {
         source: std::io::Error,
     },
     /// `NORA_CONFIG_PATH` names a file that is not valid TOML.
-    #[error("NORA_CONFIG_PATH={path} contains invalid TOML: {source}")]
-    InvalidToml {
-        path: String,
-        #[source]
-        source: toml::de::Error,
-    },
+    #[error("NORA_CONFIG_PATH={path} contains invalid TOML: {problem}")]
+    InvalidToml { path: String, problem: TomlProblem },
     /// An environment override has a value that cannot be applied.
     #[error("fatal env override error: {0}")]
     EnvOverride(String),
@@ -90,6 +86,66 @@ pub enum ConfigLoadError {
         .keys.join(", ")
     )]
     UnknownKeys { path: String, keys: Vec<String> },
+}
+
+/// Why a file is not a configuration, as it is reported: the line and column the parser
+/// stopped at and its message, never the line itself, which can hold a secret (the password of
+/// an upstream address). The message can quote a value (serde's `invalid type: string "…"`):
+/// the userinfo of every string of the file that the log filter would miss is masked in it.
+#[derive(Debug)]
+pub struct TomlProblem {
+    at: Option<(usize, usize)>,
+    message: String,
+}
+
+impl TomlProblem {
+    fn new(content: &str, error: &toml::de::Error) -> Self {
+        let at = error
+            .span()
+            .and_then(|span| content.get(..span.start))
+            .map(|before| {
+                let line = before.matches('\n').count() + 1;
+                let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                (line, column)
+            });
+        let mask = crate::log_redact::KnownTexts::default();
+        mask.mask_also(
+            strings_of(content)
+                .iter()
+                .flat_map(|text| crate::url_userinfo::texts_the_filter_misses(text)),
+        );
+        Self {
+            at,
+            message: mask.redact_text(error.message()).into_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for TomlProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.at {
+            Some((line, column)) => write!(f, "line {line}, column {column}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+/// Every string value of `content` read as TOML without the settings' types; none when it is
+/// not TOML (the parser's messages then quote no value).
+fn strings_of(content: &str) -> Vec<String> {
+    fn walk(value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::String(text) => out.push(text.clone()),
+            toml::Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            toml::Value::Table(table) => table.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(table) = content.parse::<toml::Table>() {
+        table.values().for_each(|v| walk(v, &mut out));
+    }
+    out
 }
 
 /// The config file read from the working directory when `NORA_CONFIG_PATH` is unset.
@@ -364,6 +420,8 @@ pub struct Config {
     #[serde(default)]
     pub cpan: CpanConfig,
     #[serde(default)]
+    pub composer: ComposerConfig,
+    #[serde(default)]
     pub hf: HfConfig,
     #[serde(default)]
     pub auth: AuthConfig,
@@ -425,6 +483,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
         RegistryType::Rpm => "NORA_RPM_ENABLED",
         RegistryType::Deb => "NORA_DEB_ENABLED",
         RegistryType::Cpan => "NORA_CPAN_ENABLED",
+        RegistryType::Composer => "NORA_COMPOSER_ENABLED",
         RegistryType::HuggingFace => "NORA_HF_ENABLED",
     }
 }
@@ -447,7 +506,8 @@ pub(crate) fn release_date_check(rt: RegistryType) -> ReleaseDateCheck {
         | RegistryType::Ansible
         | RegistryType::Nuget
         | RegistryType::PubDart
-        | RegistryType::Conan => ReleaseDateCheck::Dated,
+        | RegistryType::Conan
+        | RegistryType::Composer => ReleaseDateCheck::Dated,
     }
 }
 
@@ -610,6 +670,7 @@ impl Config {
                 RegistryType::Rpm => self.rpm.enabled = on,
                 RegistryType::Deb => self.deb.enabled = on,
                 RegistryType::Cpan => self.cpan.enabled = on,
+                RegistryType::Composer => self.composer.enabled = on,
                 RegistryType::HuggingFace => self.hf.enabled = on,
             }
         }
@@ -665,6 +726,9 @@ impl Config {
         }
         if self.cpan.enabled {
             set.insert(RegistryType::Cpan);
+        }
+        if self.composer.enabled {
+            set.insert(RegistryType::Composer);
         }
         if self.hf.enabled {
             set.insert(RegistryType::HuggingFace);
@@ -723,6 +787,10 @@ impl Config {
             RegistryType::Rpm => self.rpm.enabled && !self.rpm.proxies.is_empty(),
             RegistryType::Deb => self.deb.enabled && !self.deb.proxies.is_empty(),
             RegistryType::Cpan => self.cpan.enabled && self.cpan.proxy.is_some(),
+            RegistryType::Composer => {
+                self.composer.enabled
+                    && (self.composer.proxy.is_some() || !self.composer.proxies.is_empty())
+            }
             RegistryType::HuggingFace => self.hf.enabled && self.hf.proxy.is_some(),
         }
     }
@@ -763,6 +831,7 @@ impl Config {
             // its handlers (quarantine gates proxy downloads).
             RegistryType::Raw => return QuarantineMode::Off,
             RegistryType::Cpan => self.curation.cpan.quarantine.as_ref(),
+            RegistryType::Composer => self.curation.composer.quarantine.as_ref(),
             // Hugging Face has no curation section and its handler no quarantine path
             // (files are kept by the digest the Hub names and checked on the way in), so
             // nothing in it enforces a quarantine; counting it would be the same phantom
@@ -883,6 +952,24 @@ impl Config {
                 );
             }
         }
+        // Composer
+        if self.composer.proxy_auth.is_some() && std::env::var("NORA_COMPOSER_PROXY_AUTH").is_err()
+        {
+            tracing::warn!("Composer proxy credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXY_AUTH env var");
+        }
+        for proxy in &self.composer.proxies {
+            if proxy.auth().is_some() && std::env::var("NORA_COMPOSER_PROXIES").is_err() {
+                tracing::warn!(
+                    url = %proxy.url(),
+                    "Composer upstream credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXIES env var"
+                );
+            }
+        }
+        if self.composer.github_token.is_some()
+            && std::env::var("NORA_COMPOSER_GITHUB_TOKEN").is_err()
+        {
+            tracing::warn!("Composer GitHub token in config.toml is plaintext — consider NORA_COMPOSER_GITHUB_TOKEN env var");
+        }
         // Cargo
         if self.cargo.proxy_auth.is_some() && std::env::var("NORA_CARGO_PROXY_AUTH").is_err() {
             tracing::warn!("Cargo proxy credentials in config.toml are plaintext — consider NORA_CARGO_PROXY_AUTH env var");
@@ -912,6 +999,78 @@ impl Config {
         }
     }
 
+    /// The upstream addresses configured for `reg`, as written: every one its proxy asks.
+    /// The match is exhaustive, so a new format has to say here where its upstreams are.
+    pub fn upstream_urls_of(&self, reg: RegistryType) -> Vec<String> {
+        match reg {
+            RegistryType::Docker => self
+                .docker
+                .upstreams
+                .iter()
+                .map(|u| u.url.clone())
+                .collect(),
+            RegistryType::Maven => self
+                .maven
+                .proxies
+                .iter()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Npm => self
+                .npm
+                .upstream_urls()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            RegistryType::Cargo => self.cargo.proxy.clone().into_iter().collect(),
+            RegistryType::PyPI => self
+                .pypi
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Go => self.go.proxy.clone().into_iter().collect(),
+            RegistryType::Raw => vec![],
+            RegistryType::Gems => self.gems.proxy.clone().into_iter().collect(),
+            RegistryType::Terraform => self.terraform.proxy.clone().into_iter().collect(),
+            RegistryType::Ansible => self.ansible.proxy.clone().into_iter().collect(),
+            RegistryType::Nuget => self.nuget.proxy.clone().into_iter().collect(),
+            RegistryType::PubDart => self.pub_dart.proxy.clone().into_iter().collect(),
+            RegistryType::Conan => self.conan.proxy.clone().into_iter().collect(),
+            RegistryType::Rpm => self
+                .rpm
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Deb => self
+                .deb
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Cpan => self.cpan.proxy.clone().into_iter().collect(),
+            RegistryType::Composer => self
+                .composer
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::HuggingFace => self.hf.proxy.clone().into_iter().collect(),
+        }
+    }
+
+    /// Every upstream address NORA may ask, as written: each format's
+    /// ([`Self::upstream_urls_of`]) and the NuGet search and autocomplete services.
+    pub fn every_upstream_url(&self) -> Vec<String> {
+        let mut urls: Vec<String> = RegistryType::all()
+            .iter()
+            .flat_map(|reg| self.upstream_urls_of(*reg))
+            .collect();
+        urls.push(self.nuget.search_service.clone());
+        urls.push(self.nuget.autocomplete.clone());
+        urls
+    }
+
     /// Collect all configured upstream hostnames for leak detection (#386).
     ///
     /// Returns `(registry_name, hostname)` pairs extracted from proxy URLs.
@@ -919,13 +1078,10 @@ impl Config {
     pub fn upstream_hostnames(&self) -> Vec<(String, String)> {
         let mut result = Vec::new();
 
+        // The host as written, read after the parser takes the userinfo out: a user is not a
+        // host to look for in served bodies, and must not be logged as one.
         let extract_host = |url: &str| -> Option<String> {
-            let without_scheme = url
-                .strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .unwrap_or(url);
-            let host = without_scheme.split('/').next()?;
-            let host = host.split(':').next()?;
+            let host = crate::url_userinfo::written_host(url)?;
             if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
                 return None;
             }
@@ -1028,6 +1184,13 @@ impl Config {
             }
         }
 
+        // Composer upstreams: every one, the single `proxy` included.
+        for up in self.composer.upstreams() {
+            if let Some(host) = extract_host(up.url()) {
+                result.push((RegistryType::Composer.as_str().to_string(), host));
+            }
+        }
+
         // Deduplicate
         result.sort();
         result.dedup();
@@ -1081,6 +1244,15 @@ impl Config {
             if value == 0 {
                 errors.push(format!("{key} must not be 0"));
             }
+        }
+
+        // 1b. A zero revalidation ceiling would time out every request that has a stored copy:
+        // the copy would be served stale forever and never refreshed (#1230).
+        if self.terraform.revalidate_timeout == 0 {
+            errors.push(
+                "terraform.revalidate_timeout must not be 0: a stored copy would never be refreshed"
+                    .to_string(),
+            );
         }
 
         let keep_alive = self.server.keep_alive_timeout;
@@ -1444,8 +1616,7 @@ impl Config {
 
         // 9. Docker upstream prefix validation
         {
-            const RESERVED_PREFIXES: &[&str] =
-                &["blobs", "manifests", "tags", "uploads", "_catalog", "v2"];
+            use registry::RESERVED_DOCKER_SEGMENTS as RESERVED_PREFIXES;
             let mut seen_prefixes = std::collections::HashSet::new();
             for (i, upstream) in self.docker.upstreams.iter().enumerate() {
                 if let Some(ref prefix) = upstream.prefix {
@@ -1479,16 +1650,29 @@ impl Config {
             }
         }
 
-        // 9b. Docker default_action=deny without any prefixed upstream is a no-op trap
+        // 9b. Docker default_action=deny without any prefixed or bound upstream is a no-op trap
         if self.docker.default_action == DefaultAction::Deny
             && self.docker.enabled
-            && !self.docker.upstreams.iter().any(|u| u.prefix.is_some())
+            && !self
+                .docker
+                .upstreams
+                .iter()
+                .any(|u| u.prefix.is_some() || u.is_bound())
         {
             warnings.push(
-                "docker.default_action=\"deny\" but no upstream has a prefix configured — \
-                 all requests will be denied. Add prefix= to at least one [[docker.upstreams]]"
+                "docker.default_action=\"deny\" but no upstream has a prefix or namespaces configured — \
+                 all requests will be denied. Add prefix= or namespaces= to at least one [[docker.upstreams]]"
                     .to_string(),
             );
+        }
+
+        // 9b'. Docker upstream namespaces (#1188): one owner per name, no pattern in prefix
+        {
+            let (w, e) = self
+                .docker
+                .namespaces_problems(&self.curation.internal_namespaces);
+            warnings.extend(w);
+            errors.extend(e);
         }
 
         // 9c. npm multi-upstream (#1055): scope ownership, one default, credentials
@@ -1496,6 +1680,40 @@ impl Config {
             let (w, e) = self.npm.proxies_problems();
             warnings.extend(w);
             errors.extend(e);
+        }
+
+        // 9d. NuGet push (#1210): it takes packages only from a caller who writes, so it needs
+        // authentication, and its limits must let a push through.
+        if self.nuget.push {
+            if !self.auth.enabled {
+                errors.push(
+                    "nuget.push=true needs auth.enabled=true: without authentication anyone could \
+                     push a version, and a pushed version is never replaced"
+                        .to_string(),
+                );
+            }
+            for (key, value) in [
+                (
+                    "nuget.push_limits.max_size",
+                    self.nuget.push_limits.max_size,
+                ),
+                (
+                    "nuget.push_limits.idle_timeout",
+                    self.nuget.push_limits.idle_timeout,
+                ),
+                (
+                    "nuget.push_limits.deadline",
+                    self.nuget.push_limits.deadline,
+                ),
+                (
+                    "nuget.push_limits.slots",
+                    self.nuget.push_limits.slots as u64,
+                ),
+            ] {
+                if value == 0 {
+                    errors.push(format!("{key} must not be 0 with nuget.push=true"));
+                }
+            }
         }
 
         // 10. [registries].enable validation
@@ -1549,7 +1767,7 @@ impl Config {
             let (cfg, unknown) =
                 parse_config(&content).map_err(|source| ConfigLoadError::InvalidToml {
                     path: config_path.clone(),
-                    source,
+                    problem: TomlProblem::new(&content, &source),
                 })?;
             refuse_hf_curation_keys(&config_path, &unknown)?;
             unknown_keys = surface_unknown_keys(&config_path, unknown, strict)?;
@@ -1565,7 +1783,8 @@ impl Config {
                         cfg
                     }
                     Err(e) => {
-                        tracing::warn!(path = %fallback, error = %e, "config exists but contains invalid TOML, using defaults");
+                        let problem = TomlProblem::new(&content, &e);
+                        tracing::warn!(path = %fallback, error = %problem, "config exists but contains invalid TOML, using defaults");
                         Config::default()
                     }
                 },
@@ -1590,22 +1809,46 @@ impl Config {
     }
 
     /// Validate: warnings are logged, errors reject the configuration.
+    ///
+    /// Each text is written with the userinfo of this configuration's upstreams masked: the
+    /// process's log filter learns it only once the configuration is accepted.
     fn checked(mut self) -> Result<Self, ConfigLoadError> {
         if self.server.public_url.is_none() {
             self.server.public_url =
                 Some(format!("http://{}:{}", self.server.host, self.server.port));
         }
         let (warnings, errors) = self.validate();
-        for w in &warnings {
+        let mask = self.userinfo_mask();
+        let masked = |text: String| mask.redact_text(&text).into_owned();
+        for w in warnings.into_iter().map(masked) {
             tracing::warn!("Config validation: {}", w);
         }
         if !errors.is_empty() {
+            let errors: Vec<String> = errors.into_iter().map(masked).collect();
             for e in &errors {
                 tracing::error!("Config validation: {}", e);
             }
             return Err(ConfigLoadError::Invalid(errors));
         }
         Ok(self)
+    }
+
+    /// The userinfo of the configured upstreams that the log filter cannot find by reading a
+    /// URL ([`crate::url_userinfo::texts_the_filter_misses`]): what the process masks in every
+    /// output once this configuration is read.
+    pub fn userinfo_the_filter_misses(&self) -> Vec<String> {
+        self.every_upstream_url()
+            .iter()
+            .flat_map(|url| crate::url_userinfo::texts_the_filter_misses(url))
+            .collect()
+    }
+
+    /// A mask of [`Self::userinfo_the_filter_misses`], for what is written before the process
+    /// learns it.
+    fn userinfo_mask(&self) -> crate::log_redact::KnownTexts {
+        let mask = crate::log_redact::KnownTexts::default();
+        mask.mask_also(self.userinfo_the_filter_misses());
+        mask
     }
 
     /// The configuration file `NORA_CONFIG_PATH` names; `None` reads `config.toml` of the
@@ -1632,8 +1875,13 @@ impl Config {
         // one path for both sources, so neither can skip the unknown-key check
         let mut config: Config = match file {
             Some((path, content)) => {
-                let (config, unknown) = parse_config(&content)
-                    .map_err(|e| format!("Invalid TOML in {}: {}", path, e))?;
+                let (config, unknown) = parse_config(&content).map_err(|e| {
+                    format!(
+                        "Invalid TOML in {}: {}",
+                        path,
+                        TomlProblem::new(&content, &e)
+                    )
+                })?;
                 refuse_hf_curation_keys(&path, &unknown)
                     .map_err(|e| format!("Reload refused: {}", e))?;
                 surface_unknown_keys(&path, unknown, config_strict_from_env())
@@ -1659,7 +1907,8 @@ impl Config {
             tracing::warn!("Config validation: {}", w);
         }
         if !errors.is_empty() {
-            return Err(format!("Validation errors: {}", errors.join("; ")));
+            let text = format!("Validation errors: {}", errors.join("; "));
+            return Err(config.userinfo_mask().redact_text(&text).into_owned());
         }
         Ok(config)
     }
@@ -1697,6 +1946,7 @@ impl Config {
         self.rpm.apply_env_overrides();
         self.deb.apply_env_overrides();
         self.cpan.apply_env_overrides();
+        self.composer.apply_env_overrides();
         self.hf.apply_env_overrides();
 
         // Rate limit, GC, retention
@@ -1862,8 +2112,8 @@ mod tests {
         assert_eq!(config.auth_burst, 5);
         assert_eq!(config.upload_rps, 200);
         assert_eq!(config.upload_burst, 500);
-        assert_eq!(config.general_rps, 100);
-        assert_eq!(config.general_burst, 200);
+        assert_eq!(config.general_rps, 5000);
+        assert_eq!(config.general_burst, 50000);
     }
 
     // NORA_RATE_LIMIT_*_RPS/_BURST reach the config unchanged, also far
@@ -2145,6 +2395,7 @@ proxies = [
         assert_eq!(config.auth.htpasswd_file, "users.htpasswd");
         assert_eq!(config.auth.token_storage, "data/tokens");
         assert!(!config.cpan.enabled, "CPAN defaults to disabled");
+        assert!(!config.composer.enabled, "Composer defaults to disabled");
         assert!(!config.hf.enabled, "Hugging Face defaults to disabled");
     }
 
@@ -2479,6 +2730,32 @@ proxies = [
         assert_eq!(config.storage.s3_url, "http://127.0.0.1:9000");
     }
 
+    /// The Terraform revalidation ceiling: 5 s by default, below the 10 s Terraform waits for a
+    /// mirror request (#1230); `NORA_TF_REVALIDATE_TIMEOUT` sets it; a zero is refused, since every
+    /// request with a stored copy would time out at once and the copy never be refreshed.
+    #[test]
+    fn terraform_revalidate_timeout_default_env_and_zero() {
+        let _lock = env_lock();
+        let config = Config::default();
+        assert_eq!(config.terraform.revalidate_timeout, 5);
+        let mut config = Config::default();
+        std::env::set_var("NORA_TF_REVALIDATE_TIMEOUT", "3");
+        let applied = config.apply_env_overrides();
+        std::env::remove_var("NORA_TF_REVALIDATE_TIMEOUT");
+        applied.unwrap();
+        assert_eq!(config.terraform.revalidate_timeout, 3);
+        let (_, errors) = config.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        config.terraform.revalidate_timeout = 0;
+        let (_, errors) = config.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("terraform.revalidate_timeout")),
+            "{errors:?}"
+        );
+    }
+
     #[test]
     fn test_env_override_npm() {
         let _lock = env_lock();
@@ -2686,6 +2963,7 @@ proxies = [
         assert_serde_default_eq_default::<RpmConfig>("rpm");
         assert_serde_default_eq_default::<DebConfig>("deb");
         assert_serde_default_eq_default::<CpanConfig>("cpan");
+        assert_serde_default_eq_default::<ComposerConfig>("composer");
         assert_serde_default_eq_default::<HfConfig>("hf");
         assert_serde_default_eq_default::<SigningConfig>("signing");
 
@@ -2802,6 +3080,29 @@ proxies = [
         assert!(script.contains(&wanted), "install.sh's unit lacks {wanted}");
     }
 
+    /// #1190: every unit NORA ships answers `systemctl reload` with the SIGHUP that re-reads the
+    /// configuration, as the deployment guide says; without `ExecReload` systemd refuses the job.
+    #[test]
+    fn units_reload_with_sighup() {
+        let wanted = "ExecReload=/bin/kill -HUP $MAINPID";
+        for (name, unit) in [
+            (
+                "dist/nora.service",
+                include_str!("../../../dist/nora.service"),
+            ),
+            (
+                "deploy/nora.service",
+                include_str!("../../../deploy/nora.service"),
+            ),
+            ("dist/install.sh", include_str!("../../../dist/install.sh")),
+        ] {
+            assert!(
+                unit.lines().any(|line| line.trim() == wanted),
+                "{name} lacks {wanted}"
+            );
+        }
+    }
+
     /// Every fatal case of loading comes back as its own typed error, never a panic:
     /// an unreadable config file, invalid TOML, and a configuration validation rejects.
     #[test]
@@ -2834,6 +3135,20 @@ proxies = [
         assert!(invalid.to_string().contains("storage.path"), "{invalid}");
     }
 
+    /// A typo in a Docker upstream refuses the file instead of being listed and ignored (#1188):
+    /// a misspelt `namespaces` leaves a private registry in the fallback chain, where a public
+    /// upstream answers its names.
+    #[test]
+    fn a_typo_in_a_docker_upstream_refuses_the_file() {
+        for key in ["namespace_s = [\"team-*\"]", "auht = \"user:pass\""] {
+            let content =
+                format!("[[docker.upstreams]]\nurl = \"https://harbor.example\"\n{key}\n");
+            let err = parse_config(&content).expect_err(&content).to_string();
+            let field = key.split(' ').next().unwrap();
+            assert!(err.contains(field), "{err}");
+        }
+    }
+
     /// Paths of the unknown keys of `content`, sorted; panics if it does not parse.
     fn unknown_keys(content: &str) -> Vec<String> {
         let (_, mut keys) = parse_config(content).unwrap_or_else(|e| panic!("{e}\n{content}"));
@@ -2851,9 +3166,10 @@ proxies = [
             [curation]
             mdoe = "enforce"
 
-            [[docker.upstreams]]
-            url = "https://registry-1.docker.io"
-            auht = "user:pass"
+            [[auth.oidc.providers]]
+            name = "gh"
+            issuer = "https://gh.example"
+            aduience = "nora"
 
             [unknwon_section]
             a = 1
@@ -2862,8 +3178,8 @@ proxies = [
         assert_eq!(
             unknown_keys(content),
             [
+                "auth.oidc.providers.0.aduience",
                 "curation.mdoe",
-                "docker.upstreams.0.auht",
                 "typo_top",
                 "unknwon_section"
             ]
@@ -2876,7 +3192,8 @@ proxies = [
     /// A typo in any table of the config is listed — derived from the serialized default
     /// config, so a new section or nested table is covered without editing this test.
     /// Tables whose keys are names (maps) cannot hold an unknown key; they are pinned
-    /// below, so a struct table cannot hide among them.
+    /// below, so a struct table cannot hide among them. A struct with `deny_unknown_fields`
+    /// refuses the file instead of listing the key, and is pinned separately.
     #[test]
     fn a_typo_in_any_table_is_listed() {
         fn strip_nulls(v: &mut serde_json::Value) {
@@ -2924,6 +3241,7 @@ proxies = [
         assert!(all.len() > 25, "the walk stopped seeing tables: {all:?}");
 
         let mut maps = Vec::new();
+        let mut refused = Vec::new();
         for table in &all {
             let mut doc = default.clone();
             insert_typo(&mut doc, table);
@@ -2938,6 +3256,8 @@ proxies = [
                     };
                     assert_eq!(keys, [want], "typo in [{dotted}]");
                 }
+                // a struct with deny_unknown_fields refuses the file and names the key
+                Err(e) if e.to_string().contains("unknown field `zz_typo`") => refused.push(dotted),
                 Err(_) => maps.push(dotted),
             }
         }
@@ -2945,6 +3265,11 @@ proxies = [
             maps,
             ["circuit_breaker.overrides", "deb.proxies", "rpm.proxies"],
             "only name-keyed maps may refuse a typo key; a struct here hides its typos"
+        );
+        assert_eq!(
+            refused,
+            ["docker.upstreams.0"],
+            "a struct that refuses must name the key"
         );
     }
 
@@ -3005,6 +3330,10 @@ proxies = [
             proxy_auth = "u:p"  # secret
             [cpan]
             proxy_auth = "u:p"  # secret
+            [composer]
+            proxy_auth = "u:p"  # secret
+            github_token = "t"  # secret
+            proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
             [rpm.proxies]
             fedora = { url = "https://rpm.example", auth = "u:p" }  # secret
         "#;
@@ -3776,6 +4105,229 @@ proxies = [
         );
     }
 
+    /// One `[[docker.upstreams]]` entry as `(prefix, namespaces)`.
+    type Entry<'a> = (Option<&'a str>, &'a [&'a str]);
+
+    /// `docker` config whose upstreams are `(prefix, namespaces)` pairs, through the production
+    /// validation; returns (warnings, errors) that mention docker.
+    fn docker_problems(
+        entries: &[Entry<'_>],
+        action: DefaultAction,
+        internal: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut config = Config::default();
+        config.docker.default_action = action;
+        config.curation.internal_namespaces = internal.iter().map(|p| p.to_string()).collect();
+        config.docker.upstreams = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (prefix, masks))| DockerUpstream {
+                metadata_ttl: None,
+                url: format!("https://r{i}.example"),
+                auth: None,
+                namespace: None,
+                prefix: prefix.map(str::to_string),
+                namespaces: masks.iter().map(|m| m.to_string()).collect(),
+            })
+            .collect();
+        let (warnings, errors) = config.validate();
+        let docker = |v: Vec<String>| v.into_iter().filter(|m| m.contains("docker")).collect();
+        (docker(warnings), docker(errors))
+    }
+
+    /// #1188: a name has one owner, a pattern lives in `namespaces` and nowhere else, and an
+    /// entry must be a first path segment or one followed by `*`.
+    #[test]
+    fn docker_namespaces_are_refused_unless_every_name_has_one_owner() {
+        let allow = DefaultAction::Allow;
+        #[rustfmt::skip]
+        let refused: &[(&[Entry], &str)] = &[
+            (&[(None, &["team-*"]), (None, &["te*"])],         "overlaps \"te*\""),
+            (&[(None, &["team-a"]), (None, &["team-*"])],      "overlaps \"team-*\""),
+            (&[(None, &["ops"]), (None, &["ops"])],            "overlaps \"ops\""),
+            (&[(Some("team-a"), &[]), (None, &["team-*"])],    "holds for prefix \"team-a\""),
+            (&[(Some("hub"), &["hub"])],                       "holds for prefix \"hub\""),
+            (&[(Some("*"), &[]), (None, &[])],                 "matched literally"),
+            (&[(Some("team-?"), &[])],                         "matched literally"),
+            (&[(None, &["v*"])],                               "reserved"),
+            (&[(None, &["blob*"])],                            "reserved"),
+            (&[(Some("_"), &[])],                              "not an image name segment"),
+        ];
+        for (entries, want) in refused {
+            let (_, errors) = docker_problems(entries, allow, &[]);
+            assert!(
+                errors.iter().any(|e| e.contains(want)),
+                "{entries:?}: {errors:?}"
+            );
+        }
+        for mask in [
+            "",
+            "*",
+            "Team-a",
+            "team/a",
+            "team.example",
+            "team**",
+            "*-a",
+            "te*m",
+            "-team",
+            "team-a ",
+        ] {
+            let (_, errors) = docker_problems(&[(None, &[mask])], allow, &[]);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("is not a first path segment")),
+                "{mask:?}: {errors:?}"
+            );
+        }
+        #[rustfmt::skip]
+        let accepted: &[&[Entry]] = &[
+            &[(None, &["team-*", "ops"]), (None, &[])],
+            &[(None, &["team-a*"]), (None, &["team-b*"]), (None, &[])],
+            &[(Some("ghcr"), &[]), (None, &["team-*"]), (None, &[])],
+            // one entry may repeat itself, and may also be reached by its own prefix
+            &[(Some("harbor"), &["team-*", "team-a"]), (None, &[])],
+            &[(None, &["a_b", "x1-*"]), (None, &[])],
+        ];
+        for entries in accepted {
+            let (_, errors) = docker_problems(entries, allow, &[]);
+            assert!(errors.is_empty(), "{entries:?}: {errors:?}");
+        }
+    }
+
+    /// `_` holds the images pushed under a registry host or prefix: an upstream's copies may not
+    /// be stored there, whether its namespace is set or derived from its url.
+    #[test]
+    fn docker_namespace_of_pushes_under_a_host_is_refused_to_an_upstream() {
+        let _lock = crate::test_env::env_lock();
+        let mut config = Config::default();
+        config.docker.upstreams = vec![DockerUpstream {
+            metadata_ttl: None,
+            url: "https://r0.example".to_string(),
+            auth: None,
+            namespace: Some("_".to_string()),
+            prefix: None,
+            namespaces: Vec::new(),
+        }];
+        let (_, errors) = config.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("images pushed under a registry host or prefix")),
+            "{errors:?}"
+        );
+        config.docker.upstreams[0].namespace = Some("r0".to_string());
+        let (_, errors) = config.validate();
+        assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+    }
+
+    /// #1271: a namespace with no dot is a namespace like any other — derived from a host
+    /// (`http://harbor:5000`) or given explicitly, the config does not refuse it.
+    #[test]
+    fn a_dotless_docker_namespace_is_accepted() {
+        let _lock = crate::test_env::env_lock();
+        let mut config = Config::default();
+        config.docker.upstreams = vec![DockerUpstream {
+            url: "http://harbor:5000".to_string(),
+            auth: None,
+            namespace: None,
+            prefix: None,
+            namespaces: Vec::new(),
+            metadata_ttl: None,
+        }];
+        let (_, errors) = config.validate();
+        assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+        config.docker.upstreams[0].namespace = Some("harbor".to_string());
+        let (_, errors) = config.validate();
+        assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+    }
+
+    /// #1188 warnings: deny with only bound upstreams is not a deny-everything trap; every entry
+    /// bound leaves public names local; a namespace curation calls internal is never proxied.
+    #[test]
+    fn docker_namespaces_warn_where_the_config_does_not_say_what_it_seems() {
+        let (warnings, _) = docker_problems(
+            &[(None, &["team-*"]), (None, &[])],
+            DefaultAction::Deny,
+            &[],
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("all requests will be denied")),
+            "{warnings:?}"
+        );
+        let (warnings, _) = docker_problems(&[(None, &[])], DefaultAction::Deny, &[]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("all requests will be denied")),
+            "{warnings:?}"
+        );
+
+        let (warnings, _) = docker_problems(&[(None, &["team-*"])], DefaultAction::Allow, &[]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("every entry has namespaces")),
+            "{warnings:?}"
+        );
+        let (warnings, _) = docker_problems(
+            &[(None, &["team-*"]), (None, &[])],
+            DefaultAction::Allow,
+            &[],
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("every entry has namespaces")),
+            "{warnings:?}"
+        );
+
+        for (pattern, meets) in [
+            ("*", true),
+            ("*-internal", true),
+            ("team-a/**", true),
+            ("team-a/secret", true),
+            ("team-a/*", true),
+            ("te*", true),
+            ("team-b*", true),
+            ("other/**", false),
+            ("teamx*", false),
+            ("team-a", false),
+            ("com.corp.**", false),
+        ] {
+            let (warnings, _) = docker_problems(
+                &[(None, &["team-*"]), (None, &[])],
+                DefaultAction::Allow,
+                &[pattern],
+            );
+            let warned = warnings.iter().any(|w| w.contains("internal_namespaces"));
+            assert_eq!(warned, meets, "{pattern}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn test_env_override_docker_proxies_namespaces_field() {
+        let _lock = env_lock();
+        std::env::remove_var("NORA_DOCKER_UPSTREAMS");
+        std::env::set_var(
+            "NORA_DOCKER_PROXIES",
+            "https://harbor.example|robot:pw||team-*;ops,https://registry-1.docker.io,https://ghcr.io||ghcr",
+        );
+        let mut config = Config::default();
+        config.apply_env_overrides().unwrap();
+        std::env::remove_var("NORA_DOCKER_PROXIES");
+        let u = &config.docker.upstreams;
+        assert_eq!(u.len(), 3);
+        assert_eq!(u[0].namespaces, ["team-*", "ops"]);
+        assert_eq!(u[0].prefix, None);
+        assert_eq!(crate::secrets::expose_opt(&u[0].auth), Some("robot:pw"));
+        assert!(u[1].namespaces.is_empty());
+        assert_eq!(u[2].prefix.as_deref(), Some("ghcr"));
+        assert!(u[2].namespaces.is_empty());
+    }
+
     #[test]
     fn test_env_override_docker_proxies_and_backward_compat() {
         let _lock = env_lock();
@@ -4322,6 +4874,7 @@ proxies = [
             &mut config.curation.rpm,
             &mut config.curation.deb,
             &mut config.curation.cpan,
+            &mut config.curation.composer,
         ] {
             o.quarantine = Some(QuarantineMode::Off);
         }
@@ -4537,6 +5090,7 @@ proxies = [
             (RegistryType::Rpm, NoNameOrDate),
             (RegistryType::Deb, NoNameOrDate),
             (RegistryType::Cpan, NoDate),
+            (RegistryType::Composer, Dated),
             (RegistryType::HuggingFace, NoDate),
         ];
         assert_eq!(expected.len(), RegistryType::all().len());
@@ -4567,6 +5121,8 @@ proxies = [
             (RegistryType::Rpm, "[rpm]\nenabled = true\n[rpm.proxies]\nfedora = \"https://repo.example.com/fedora\"\n", none),
             (RegistryType::Deb, "[deb]\nenabled = true\n[deb.proxies]\ndebian = \"https://deb.debian.org/debian\"\n", none),
             (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
+            (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
+            (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
         ]
     }
 
@@ -4590,6 +5146,9 @@ proxies = [
             RegistryType::Rpm => (c.rpm.enabled, c.rpm.proxies) = (true, Default::default()),
             RegistryType::Deb => (c.deb.enabled, c.deb.proxies) = (true, Default::default()),
             RegistryType::Cpan => (c.cpan.enabled, c.cpan.proxy) = (true, None),
+            RegistryType::Composer => {
+                (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
+            }
             RegistryType::Raw => c.raw.enabled = true,
             RegistryType::HuggingFace => (c.hf.enabled, c.hf.proxy) = (true, None),
         }
@@ -4613,6 +5172,7 @@ proxies = [
             RegistryType::Rpm => c.rpm.enabled = false,
             RegistryType::Deb => c.deb.enabled = false,
             RegistryType::Cpan => c.cpan.enabled = false,
+            RegistryType::Composer => c.composer.enabled = false,
             RegistryType::Raw => c.raw.enabled = false,
             RegistryType::HuggingFace => c.hf.enabled = false,
         }
@@ -5029,6 +5589,7 @@ proxies = [
             RegistryType::Rpm => Some("RPM"),
             RegistryType::Deb => Some("DEB"),
             RegistryType::Cpan => Some("CPAN"),
+            RegistryType::Composer => Some("COMPOSER"),
             RegistryType::HuggingFace => None,
         }
     }
@@ -6080,6 +6641,7 @@ proxies = [
             s3_virtual_hosted: false,
             gcs_service_account_path: None,
             gcs_base_url: None,
+            answer_timeout_secs: 10,
         };
         let debug_output = format!("{:?}", config);
         assert!(
@@ -6353,6 +6915,36 @@ proxies = [
                 prop_assert_eq!(actual, expected,
                     "CIDR {} vs addr {}: expected={}, actual={}",
                     cidr, addr, expected, actual);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod reload_userinfo_tests {
+        use super::Config;
+
+        /// A reload (SIGHUP) of a file that is not TOML, or that the settings cannot be read from,
+        /// says where without the line, and no value it quotes shows its userinfo.
+        #[test]
+        fn a_reload_of_a_broken_file_shows_no_userinfo() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            for password in ["s3cr3t", "pa ss", "pa %73s"] {
+                for text in [
+                    format!(
+                        "[npm]\nproxy = \"https://ci-bot:{password}@mirror.example/npm\" oops\n"
+                    ),
+                    format!("[server]\nport = \"https://ci-bot:{password}@mirror.example/npm\"\n"),
+                ] {
+                    std::fs::write(&path, &text).unwrap();
+                    let error = Config::try_load_from(Some(path.to_str().unwrap().to_string()))
+                        .expect_err("broken file");
+                    assert!(error.contains("line 2, column"), "{text}: {error}");
+                    for secret in ["ci-bot", password, "pa%20ss", "pa%20%73s"] {
+                        assert!(!error.contains(secret), "{text}: shows {secret}: {error}");
+                    }
+                }
             }
         }
     }

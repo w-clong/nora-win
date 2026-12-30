@@ -458,7 +458,7 @@ async fn download(
     headers: axum::http::HeaderMap,
     Path((crate_name, version)): Path<(String, String)>,
 ) -> Response {
-    if !is_valid_crate_name(&crate_name) || !crate::validation::is_one_segment(&version) {
+    if !is_valid_crate_name(&crate_name) || !is_valid_crate_version(&version) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     // The upstream path keeps the name as cargo sent it (the published name, from the index):
@@ -1209,7 +1209,7 @@ async fn published_state(storage: &Storage, prefix: &str, name: &str) -> Publish
         Ok(keys) if keys.is_empty() => Published::No,
         Ok(keys) => Published::Yes(keys),
         Err(e) => {
-            tracing::warn!(registry = "cargo", crate_name = %name, error = %e, "cargo: listing published entries failed");
+            tracing::warn!(registry = "cargo", crate_name = %name, error = %e.operator_detail(), "cargo: listing published entries failed");
             Published::Unknown
         }
     }
@@ -1261,7 +1261,11 @@ async fn assemble_cargo_index(storage: &Storage, prefix: &str, name: &str) -> Op
     // drop versions a client already saw as published. Abort instead; the caller
     // returns 500 and the existing index stays intact until a clean rebuild. An
     // empty list is a legitimate empty crate, not an error, and is preserved.
-    let mut keys = storage.list(&entries_prefix(prefix, name)).await.ok()?;
+    let mut keys = storage
+        .list(&entries_prefix(prefix, name))
+        .await
+        .inspect_err(|e| tracing::warn!(registry = "cargo", crate_name = %name, error = %e.operator_detail(), "cargo: published entries not listed; index not assembled"))
+        .ok()?;
     keys.sort();
     let mut index: Vec<u8> = Vec::new();
     for key in &keys {
@@ -1350,7 +1354,7 @@ async fn migration_source(
         Ok(keys) if !keys.is_empty() => return Ok(None), // already migrated
         Ok(_) => {}
         Err(e) => {
-            tracing::warn!(registry = "cargo", crate_name = %name, error = %e, "cargo publish: listing published entries failed");
+            tracing::warn!(registry = "cargo", crate_name = %name, error = %e.operator_detail(), "cargo publish: listing published entries failed");
             return Err((StatusCode::SERVICE_UNAVAILABLE, "storage listing failed").into_response());
         }
     }
@@ -1611,7 +1615,7 @@ pub async fn rebuild_crate_name_records(storage: &Storage) {
     let keys = match storage.list("cargo/index-entries/").await {
         Ok(keys) => keys,
         Err(e) => {
-            tracing::warn!(registry = "cargo", error = %e, "cargo: listing published crates for their name records failed");
+            tracing::warn!(registry = "cargo", error = %e.operator_detail(), "cargo: listing published crates for their name records failed");
             return;
         }
     };
@@ -1633,7 +1637,7 @@ pub async fn rebuild_crate_name_records(storage: &Storage) {
                 .collect(),
         ),
         Err(e) => {
-            tracing::warn!(registry = "cargo", error = %e, "cargo: listing name records failed; each is read before it is written");
+            tracing::warn!(registry = "cargo", error = %e.operator_detail(), "cargo: listing name records failed; each is read before it is written");
             None
         }
     };
@@ -1673,7 +1677,9 @@ pub async fn rebuild_crate_name_records(storage: &Storage) {
     }
 }
 
-fn crate_index_prefix(name: &str) -> String {
+/// The sparse index directory of a crate (RFC 2789): `1`, `2`, `3/{first char}` or
+/// `{first two}/{next two}` of its lowercase name. `nora mirror cargo` builds index paths with it.
+pub(crate) fn crate_index_prefix(name: &str) -> String {
     let lower = name.to_lowercase();
     match lower.len() {
         1 => "1".to_string(),
@@ -1684,7 +1690,18 @@ fn crate_index_prefix(name: &str) -> String {
 }
 
 /// Validate crate name per Cargo spec.
-fn is_valid_crate_name(name: &str) -> bool {
+/// Whether a crate version in a request path is one: a SemVer version (`1.0.0`, `1.0.0-rc.1`,
+/// `1.0.0+build.5`) — ASCII letters and digits, `.`, `-`, `+`, and no `/`. A control byte, `?` or
+/// `#` in it would be dropped or cut by the upstream URL: the upstream would fetch another version
+/// than the one curation checked.
+fn is_valid_crate_version(version: &str) -> bool {
+    crate::validation::is_one_segment(version)
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+pub(crate) fn is_valid_crate_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 64 {
         return false;
     }
@@ -4412,9 +4429,7 @@ mod crate_name_every_decision_on_the_lowercase_name {
             cfg.cargo.proxy = Some(uri);
         });
         // Released an hour ago: the 7-day gate holds it, whatever the spelling.
-        let created = (chrono::Utc::now() - chrono::Duration::hours(1))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let created = crate::datetime::ago(3600).rfc3339_secs();
         let meta = serde_json::json!({"versions": [
             {"num": "0.11.4", "created_at": created}
         ]});
@@ -5388,5 +5403,115 @@ mod quarantine_first_seen {
     async fn with_trusted_dates_an_old_release_matures_in_the_quarantine() {
         let (_up, ctx) = context(true).await;
         assert_eq!(status(&ctx, DOWNLOAD).await, StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn cargo_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.cargo.proxy = Some(up.to_string());
+    }
+
+    #[tokio::test]
+    async fn version_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/cargo/api/v1/crates/evil/1.0{s}1/download"));
+            uris.push(format!("/cargo/api/v1/crates/evil/1.0.0{s}/download"));
+        }
+        uris.push("/cargo/api/v1/crates/ev%09il/1.0.0/download".to_string());
+        assert_refused("cargo", &uris, cargo_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn legitimate_semver_still_reaches_upstream() {
+        assert_served_upstream(
+            "cargo",
+            "/cargo/api/v1/crates/evil/1.0.0-rc.1+build.5/download",
+            cargo_proxy,
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod publish_over_unreadable_entries {
+    //! A publish whose entries listing cannot read the store answers 503 with no path in its
+    //! body, logs the directory for the operator, and writes nothing.
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, mutation_probe, send, LogCapture,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn publish(app: &axum::Router, vers: &str) -> (StatusCode, String) {
+        let meta = serde_json::to_vec(
+            &serde_json::json!({"name": "mycrate", "vers": vers, "deps": [], "features": {}}),
+        )
+        .unwrap();
+        let data = b"crate-data";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&meta);
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(data);
+        let resp = send(
+            app,
+            Method::PUT,
+            "/cargo/api/v1/crates/new",
+            Body::from(payload),
+        )
+        .await;
+        let status = resp.status();
+        (
+            status,
+            String::from_utf8_lossy(&body_bytes(resp).await).into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_entries_directory_is_logged_with_its_path_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+        let ctx = create_test_context_with_storage_and_config(storage, |_| {});
+        let (first, body) = publish(&ctx.app, "1.0.0").await;
+        assert!(first.is_success(), "{first}: {body}");
+        let entries = dir.path().join("cargo/index-entries/my/cr/mycrate");
+        assert!(
+            entries.is_dir(),
+            "the entries directory of a published crate"
+        );
+        probe.forget_mutations().await;
+
+        std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&entries).is_err();
+        let (capture, guard) = LogCapture::start();
+        let (status, body) = publish(&ctx.app, "1.0.1").await;
+        drop(guard);
+        std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            !body.contains("index-entries"),
+            "no path in the body: {body}"
+        );
+        let log = capture.text();
+        assert!(
+            log.contains("cargo/index-entries/my/cr/mycrate"),
+            "path in the log: {log}"
+        );
+        assert!(
+            probe.mutations().await.is_empty(),
+            "{:?}",
+            probe.mutations().await
+        );
     }
 }

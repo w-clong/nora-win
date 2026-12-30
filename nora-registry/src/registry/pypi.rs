@@ -33,6 +33,7 @@ use sha2::Digest;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 /// PEP 691 JSON content type
 const PEP691_JSON: &str = "application/vnd.pypi.simple.v1+json";
@@ -58,7 +59,7 @@ async fn list_packages(State(state): State<AppState>, headers: HeaderMap) -> imp
     let keys = match state.storage.list("pypi/").await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "pypi: failed to list storage for packages");
+            tracing::error!(error = %e.operator_detail(), "pypi: failed to list storage for packages");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -133,7 +134,7 @@ async fn package_versions(
     headers: HeaderMap,
 ) -> Response {
     let normalized = normalize_name(&name);
-    if !crate::validation::is_one_segment(&normalized) {
+    if !is_pypi_name(&name) || !crate::validation::is_one_segment(&normalized) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let prefix = format!("pypi/{}/", normalized);
@@ -157,23 +158,13 @@ async fn package_versions(
     };
     let hosted = records.hosted();
 
-    // #896: for JSON (Renovate) clients, ensure upstream PEP 700 upload-times are cached
-    // so the index can surface them. No-op if already cached / internal / no upstream.
-    // The map is read ONCE here and threaded through to [`pep700_meta`] — re-reading
-    // `dates.json` per response was a second round-trip on the hot path (#969).
-    let dates = if wants_json(&headers) && !hosted {
-        ensure_pypi_dates_cached(&state, &normalized).await
-    } else {
-        serde_json::Map::new()
-    };
-
     // Collect local files with their hashes and sizes. `list_with_meta` carries the
     // size from the listing itself; a per-key `stat()` is a HEAD per file on S3 and
     // must never appear on this path (#738, regressed on the JSON index by #969).
     let keys = match state.storage.list_with_meta(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "pypi: failed to list storage for package versions");
+            tracing::error!(error = %e.operator_detail(), "pypi: failed to list storage for package versions");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -186,7 +177,7 @@ async fn package_versions(
     let (marker_keys, markers_listed) = match state.storage.list(&marker_prefix).await {
         Ok(marker_keys) => (marker_keys, true),
         Err(e) => {
-            tracing::warn!(error = ?e, "pypi: failed to list hash markers, reading sidecars");
+            tracing::warn!(error = %e.operator_detail(), "pypi: failed to list hash markers, reading sidecars");
             (Vec::new(), false)
         }
     };
@@ -233,6 +224,7 @@ async fn package_versions(
                 };
                 local_sizes.insert(filename.to_string(), meta.size);
                 local_files.push(FileEntry {
+                    requires_python: None,
                     filename: filename.to_string(),
                     sha256,
                 });
@@ -241,8 +233,6 @@ async fn package_versions(
     }
 
     if !backfill.is_empty() {
-        use futures::FutureExt as _;
-        use std::panic::AssertUnwindSafe;
         let storage = state.storage.clone();
         let publish_locks = state.publish_locks.clone();
         let project = normalized.clone();
@@ -251,12 +241,24 @@ async fn package_versions(
                 backfill_hash_marker(&storage, &publish_locks, &project, &filename).await;
             }
         };
-        tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-            if let Err(panic) = done {
-                tracing::error!(panic = ?panic, "pypi: hash marker backfill panicked");
-            }
-        }));
+        state.cache_writes.spawn("pypi", task);
     }
+
+    // With files of its own to answer with, the index answers within `cached_wait` however
+    // the upstreams behave (#1356): the dates and the index share one deadline, every upstream is
+    // asked at once and once. Without them it waits for the upstreams as before.
+    let budget =
+        (!local_files.is_empty()).then(|| Instant::now() + cached_wait(&state.config.pypi));
+
+    // #896: for JSON (Renovate) clients, ensure upstream PEP 700 upload-times are cached
+    // so the index can surface them. No-op if already cached / internal / no upstream.
+    // The map is read ONCE here and threaded through to [`pep700_meta`] — re-reading
+    // `dates.json` per response was a second round-trip on the hot path (#969).
+    let dates = if wants_json(&headers) && !hosted {
+        ensure_pypi_dates_cached(&state, &normalized, budget).await
+    } else {
+        serde_json::Map::new()
+    };
 
     // When proxy is configured, fetch upstream index and merge with local files.
     // This fixes the case where a cp314 wheel is cached but pip 3.10 needs to
@@ -269,19 +271,9 @@ async fn package_versions(
     let mut miss = UpstreamMiss::default();
     if !is_internal && !hosted && !upstreams.is_empty() {
         let mut upstream_files: Vec<FileEntry> = Vec::new();
-        for up in &upstreams {
-            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-            match proxy_fetch_text(
-                &state.http_client,
-                &url,
-                Duration::from_secs(state.config.pypi.proxy_timeout),
-                up.auth().map(UpstreamAuth::Basic),
-                Some(("Accept", "text/html")),
-                &state.circuit_breaker,
-                BreakerScope::upstream(RegistryType::PyPI, up.url()),
-            )
-            .await
-            {
+        let texts = fetch_upstream_texts(&state, &normalized, "text/html", budget).await;
+        for (up, text) in upstreams.iter().zip(texts) {
+            match text {
                 Ok(html) => {
                     miss.answered();
                     upstream_files.extend(parse_upstream_files(&html));
@@ -358,7 +350,13 @@ async fn download_file(
     Path((name, filename)): Path<(String, String)>,
 ) -> Response {
     let normalized = normalize_name(&name);
-    if !crate::validation::is_one_segment(&normalized) {
+    if !is_pypi_name(&name) || !crate::validation::is_one_segment(&normalized) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    // A byte outside a file name's characters is a bad name, refused as such (400) before any
+    // storage or upstream access: a byte the URL parser drops or cuts at would fetch another file.
+    if !pypi_filename_bytes_allowed(&filename) {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -655,7 +653,21 @@ async fn download_file(
                 let project = normalized.clone();
                 let file_name = filename.clone();
                 let repo_index = Arc::clone(&state.repo_index);
-                tokio::spawn(async move {
+                let publish_locks = state.publish_locks.clone();
+                state.cache_writes.spawn("pypi", async move {
+                    // The cache is a second writer of the project's files. Under the lock an upload
+                    // of the same file holds, it reads again who owns the project: it writes nothing
+                    // into a hosted project, nothing over a stored file, and nothing when the
+                    // records cannot be read.
+                    let lock = crate::acquire_publish_lock(&publish_locks, &key_clone);
+                    let _guard = lock.lock().await;
+                    match own_records(&storage, &project).await {
+                        Some(records) if !records.hosted() => {}
+                        _ => return,
+                    }
+                    if storage.stat(&key_clone).await.is_some() {
+                        return;
+                    }
                     if storage.put(&key_clone, &data_clone).await.is_ok() {
                         let _ = storage
                             .put(&format!("{}.sha256", key_clone), hash.as_bytes())
@@ -778,6 +790,11 @@ async fn upload(
     if name.is_empty() || version.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing name or version").into_response();
     }
+    // A project name with a byte the upstream URL drops or cuts at is no name of the registry: it
+    // would be stored under a key the reads refuse (`download_file`, `package_versions`).
+    if !is_pypi_name(&name) {
+        return (StatusCode::BAD_REQUEST, "Invalid project name").into_response();
+    }
 
     let data = match file_data {
         Some(d) if !d.is_empty() => d,
@@ -813,6 +830,14 @@ async fn upload(
     let file_key = storage_key(&normalized, &filename);
     let lock = state.publish_lock(&file_key);
     let _guard = lock.lock().await;
+
+    // An upload makes the project NORA's own before its first file is stored, as an import does:
+    // from here on its index, its dates and its downloads come from its own files only, and no
+    // upstream is asked for the name. A claim that cannot be written stores nothing.
+    if let Err(e) = claim_imported_project(&state.storage, &normalized).await {
+        tracing::error!(error = %e, project = %normalized, "pypi: failed to claim an uploaded project");
+        return crate::registry::storage_unavailable("pypi", &own_prefix(&normalized));
+    }
 
     // Check immutability (same filename = already exists). In a hosted project a file NORA holds
     // without a record is not one of its files — an upstream served it before the import — and
@@ -879,9 +904,12 @@ async fn upload(
 // PEP 691 JSON responses — typed structs per spec
 // ============================================================================
 
+/// A distribution listed locally or by an upstream Simple index.
 struct FileEntry {
     filename: String,
     sha256: Option<String>,
+    /// Decoded upstream Python constraint; absent when the link did not specify one.
+    requires_python: Option<String>,
 }
 
 /// PEP 691 top-level response — typed to prevent field-name drift.
@@ -908,6 +936,9 @@ struct Pep691File {
     url: String,
     /// Required by PEP 691 even when no digest is known — then it is `{}` (#1100).
     hashes: Pep691Hashes,
+    /// PEP 691 Python constraint, omitted when the upstream did not specify one.
+    #[serde(rename = "requires-python", skip_serializing_if = "Option::is_none")]
+    requires_python: Option<String>,
     /// PEP 700 upload-time (RFC3339), when known (from the cached dates.json).
     #[serde(rename = "upload-time", skip_serializing_if = "Option::is_none")]
     upload_time: Option<String>,
@@ -943,6 +974,7 @@ fn versions_json_response(
                 hashes: Pep691Hashes {
                     sha256: f.sha256.clone(),
                 },
+                requires_python: f.requires_python.clone(),
                 upload_time,
                 size,
             }
@@ -1038,15 +1070,21 @@ fn versions_html_response(normalized: &str, files: &[FileEntry], base_url: &str)
         let hash_fragment = f
             .sha256
             .as_ref()
-            .map(|h| format!("#sha256={}", h))
+            .map(|h| format!("#sha256={}", html_escape(h)))
+            .unwrap_or_default();
+        let requires_python = f
+            .requires_python
+            .as_ref()
+            .map(|value| format!(" data-requires-python=\"{}\"", html_escape(value)))
             .unwrap_or_default();
         let _ = writeln!(
             html,
-            "<a href=\"{}/simple/{}/{}{}\">{}</a><br>",
+            "<a href=\"{}/simple/{}/{}{}\"{}>{}</a><br>",
             base,
             normalized,
             html_escape(&f.filename),
             hash_fragment,
+            requires_python,
             html_escape(&f.filename)
         );
     }
@@ -1082,14 +1120,19 @@ async fn pypi_publish_date(
     let dates_key = format!("pypi/{}/dates.json", normalized);
     let dates = match state.storage.get(&dates_key).await {
         Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
-        Err(_) if trust => ensure_pypi_dates_cached(state, normalized).await,
+        // A cached file waits no longer than `cached_wait` for its date (#1356).
+        Err(_) if trust => {
+            let cached = state.storage.stat(artifact_key).await.is_some();
+            let budget = cached.then(|| Instant::now() + cached_wait(&state.config.pypi));
+            ensure_pypi_dates_cached(state, normalized, budget).await
+        }
         // Without trusted dates the listing is asked for only when a release-age rule reads
         // the date: otherwise nothing uses it, and the download asks the upstream nothing more.
         Err(_)
             if crate::registry::release_date_read(state, RegistryType::PyPI)
                 && state.storage.stat(artifact_key).await.is_none() =>
         {
-            ensure_pypi_dates_cached(state, normalized).await
+            ensure_pypi_dates_cached(state, normalized, None).await
         }
         Err(_) => return None,
     };
@@ -1116,6 +1159,7 @@ async fn pypi_publish_date(
 async fn ensure_pypi_dates_cached(
     state: &AppState,
     normalized: &str,
+    budget: Option<Instant>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let key = format!("pypi/{}/dates.json", normalized);
     if let Ok(data) = state.storage.get(&key).await {
@@ -1135,19 +1179,12 @@ async fn ensure_pypi_dates_cached(
     }
     let mut map = serde_json::Map::new();
     let mut upstream_answered = false;
-    for up in &state.config.pypi.upstreams() {
-        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-        let Ok(text) = proxy_fetch_text(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.pypi.proxy_timeout),
-            up.auth().map(UpstreamAuth::Basic),
-            Some(("Accept", PEP691_JSON)),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::PyPI, up.url()),
-        )
-        .await
-        else {
+    // Within a budget a map is written only when every upstream it consulted answered: one that
+    // did not answer in time may hold the dates, and a map without them would be kept for good.
+    let mut every_answered = true;
+    for text in fetch_upstream_texts(state, normalized, PEP691_JSON, budget).await {
+        let Ok(text) = text else {
+            every_answered = false;
             continue;
         };
         upstream_answered = true;
@@ -1184,7 +1221,8 @@ async fn ensure_pypi_dates_cached(
     }
     // A map without dates is still worth persisting once an upstream has actually
     // answered: it spares every later request the full upstream JSON download (#969).
-    if !map.is_empty() || upstream_answered {
+    let complete = budget.is_none() || every_answered;
+    if complete && (!map.is_empty() || upstream_answered) {
         // Serialize from a reference — the map is returned to the caller and can hold
         // tens of thousands of entries for a large project, so do not clone it.
         if let Ok(bytes) = serde_json::to_vec(&map) {
@@ -1192,6 +1230,65 @@ async fn ensure_pypi_dates_cached(
         }
     }
     map
+}
+
+/// How long a request NORA can answer from its own files waits for the upstreams:
+/// `cached_index_wait`, never longer than `proxy_timeout` (#1356).
+fn cached_wait(pypi: &crate::config::PypiConfig) -> Duration {
+    Duration::from_secs(pypi.cached_index_wait.min(pypi.proxy_timeout))
+}
+
+/// The text each configured upstream answers for project `normalized`, in the order of the
+/// upstreams. Without a budget the upstreams are asked one after another, each with its timeout and
+/// its retry, as before. With one (the request has files of its own to answer with, #1356) they are
+/// asked at once, each once and no longer than what is left of the budget: a silent upstream costs
+/// the request at most the budget, and one that answers is not held back by it.
+async fn fetch_upstream_texts(
+    state: &AppState,
+    normalized: &str,
+    accept: &str,
+    budget: Option<Instant>,
+) -> Vec<Result<String, crate::registry::ProxyError>> {
+    let upstreams = state.config.pypi.upstreams();
+    let Some(deadline) = budget else {
+        let mut texts = Vec::with_capacity(upstreams.len());
+        for up in &upstreams {
+            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+            texts.push(
+                proxy_fetch_text(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.pypi.proxy_timeout),
+                    up.auth().map(UpstreamAuth::Basic),
+                    Some(("Accept", accept)),
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::PyPI, up.url()),
+                )
+                .await,
+            );
+        }
+        return texts;
+    };
+    futures::future::join_all(upstreams.iter().map(|up| async move {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(crate::registry::ProxyError::Network(
+                "no time left of the request's budget".to_string(),
+            ));
+        }
+        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+        crate::registry::proxy_fetch_text_with_retry(
+            &state.http_client,
+            &url,
+            (left, crate::registry::Retry::Never),
+            up.auth().map(UpstreamAuth::Basic),
+            Some(("Accept", accept)),
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::PyPI, up.url()),
+        )
+        .await
+    }))
+    .await
 }
 
 /// Normalize package name according to PEP 503 — the one normalization curation also uses
@@ -1311,7 +1408,7 @@ async fn own_records(storage: &crate::storage::Storage, normalized: &str) -> Opt
             keys.iter().filter_map(|k| k.strip_prefix(&prefix)),
         )),
         Err(e) => {
-            tracing::warn!(registry = "pypi", project = %normalized, error = %e, "pypi: own records not listed");
+            tracing::warn!(registry = "pypi", project = %normalized, error = %e.operator_detail(), "pypi: own records not listed");
             None
         }
     }
@@ -1406,7 +1503,9 @@ fn is_sha256_hex(s: &str) -> bool {
 /// Record `sha256` as the one hash marker of `filename`: delete markers left for it with
 /// another digest (the file was deleted and stored again with other bytes), then write its
 /// own. A failed step is logged; the index serves a file with no marker, or with more than
-/// one, from its sidecar.
+/// one, from its sidecar. When the markers cannot be listed the stale ones stay and the new one is
+/// written: with more than one the index reads the digest from the sidecar, never an earlier
+/// file's marker alone, and the next index request removes the others.
 async fn put_hash_marker(
     storage: &crate::storage::Storage,
     project: &str,
@@ -1423,8 +1522,13 @@ async fn put_hash_marker(
                 }
             }
         }
+        // The stale markers cannot be found to be removed. The new one is written all the same:
+        // a file with more than one marker has its digest read from its `.sha256` (the index
+        // takes a marker only when it is the file's one), and the next index request removes the
+        // others. Not writing it would leave an earlier file's marker the only one, and the index
+        // would serve that digest for these bytes.
         Err(e) => {
-            tracing::warn!(prefix = %file_prefix, error = %e, "pypi: failed to list hash markers");
+            tracing::warn!(prefix = %file_prefix, error = %e.operator_detail(), "pypi: hash markers not listed; stale ones stay until the next index request");
         }
     }
     if let Err(e) = storage.put(&marker, b"").await {
@@ -1460,13 +1564,37 @@ async fn backfill_hash_marker(
 }
 
 /// Validate PyPI filename.
+/// Whether a project name in a request is one: the characters of a PEP 508 name (ASCII letters,
+/// digits, `.`, `-`, `_`). Any other byte is dropped or cut by the upstream URL, which would then
+/// fetch another project than the one curation checked.
+fn is_pypi_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn is_valid_pypi_filename(name: &str) -> bool {
+    has_pypi_filename_chars(name) && nora_registry::pypi_files::served_extension(name).is_some()
+}
+
+/// The characters a PyPI file name holds (wheel and sdist names: ASCII letters, digits, `.`,
+/// `-`, `_`, and `+`, `!` for local versions and epochs), with no traversal. A control byte, `?`
+/// or `#` is dropped or cut by the upstream URL: the upstream would fetch another file.
+fn has_pypi_filename_chars(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
-        && nora_registry::pypi_files::served_extension(name).is_some()
+        && pypi_filename_bytes_allowed(name)
+}
+
+/// Whether every byte of a file name is one a PyPI file name holds: ASCII letters, digits, and
+/// `.`, `-`, `_`, `+`, `!`. Any other byte is a bad name (400 on download), not a missing file.
+fn pypi_filename_bytes_allowed(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
 }
 
 /// Extract filename from PyPI download URL.
@@ -1477,37 +1605,98 @@ fn extract_filename(url: &str) -> Option<&str> {
     nora_registry::pypi_files::served_extension(filename).map(|_| filename)
 }
 
-/// Parse upstream PyPI simple index HTML into file entries.
+/// Split the next attribute off the inside of an open tag: its name, raw value and the rest.
 ///
-/// Extracts filenames and optional `#sha256=` fragments from `<a href="...">` links.
-fn parse_upstream_files(html: &str) -> Vec<FileEntry> {
-    let mut files = Vec::new();
-    let mut remaining = html;
-
-    while let Some(href_start) = remaining.find("href=\"") {
-        remaining = &remaining[href_start + 6..];
-        if let Some(href_end) = remaining.find('"') {
-            let url = &remaining[..href_end];
-            if let Some(filename) = extract_filename(url) {
-                let sha256 = url.find("#sha256=").map(|pos| url[pos + 8..].to_string());
-                files.push(FileEntry {
-                    filename: filename.to_string(),
-                    sha256,
-                });
-            }
-            remaining = &remaining[href_end..];
-        }
+/// `None` ends the tag: at `>`, at the end of the page, or at a quote that never closes.
+fn next_attribute(tag: &str) -> Option<(&str, &str, &str)> {
+    let space = |c: char| c.is_ascii_whitespace();
+    let tag = tag.trim_start_matches(|c| space(c) || c == '/');
+    let (name, rest) = tag.split_at(tag.find(|c| space(c) || matches!(c, '=' | '>' | '/'))?);
+    if name.is_empty() {
+        return None;
     }
-    files
+    let Some(value) = rest.trim_start_matches(space).strip_prefix('=') else {
+        return Some((name, "", rest));
+    };
+    let value = value.trim_start_matches(space);
+    let (value, rest) = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split_once(quote)?,
+        _ => value.split_at(value.find(|c| space(c) || c == '>')?),
+    };
+    Some((name, value, rest))
+}
+
+/// Decode the entities of an attribute value; a value that does not decode is kept as written.
+fn decode_entities(value: &str) -> String {
+    quick_xml::escape::unescape(value)
+        .map_or_else(|_| value.to_string(), |decoded| decoded.into_owned())
+}
+
+/// Read each anchor's href, as written, together with its decoded Python constraint.
+///
+/// HTML attribute names are case-insensitive, and quoted values may contain `>`.
+/// This is not an XML parser on purpose: an index page is HTML, and markup that is not
+/// well-formed (a bare `&`, an open comment) must not hide the links that follow it.
+fn upstream_links(html: &str) -> impl Iterator<Item = (&str, Option<String>)> + '_ {
+    let mut rest = html;
+    std::iter::from_fn(move || loop {
+        rest = &rest[rest.find('<')? + 1..];
+        let Some(mut tag) = rest
+            .strip_prefix(['a', 'A'])
+            .filter(|tag| tag.starts_with(|c: char| c.is_ascii_whitespace() || c == '/'))
+        else {
+            continue;
+        };
+        let mut href = None;
+        let mut requires_python = None;
+        while let Some((name, value, after)) = next_attribute(tag) {
+            tag = after;
+            // Like HTML, keep the first occurrence of a duplicate attribute.
+            if name.eq_ignore_ascii_case("href") {
+                href.get_or_insert(value);
+            } else if name.eq_ignore_ascii_case("data-requires-python") {
+                requires_python.get_or_insert_with(|| decode_entities(value));
+            }
+        }
+        rest = tag;
+        if let Some(href) = href {
+            return Some((href, requires_python));
+        }
+    })
+}
+
+/// Parse filenames, optional `#sha256=` fragments and Python constraints from upstream links.
+fn parse_upstream_files(html: &str) -> Vec<FileEntry> {
+    upstream_links(html)
+        .filter_map(|(url, requires_python)| {
+            let filename = extract_filename(url)?;
+            // Decoded whole, never shortened; the page writer escapes it again.
+            let sha256 = url
+                .split_once("#sha256=")
+                .map(|(_, digest)| decode_entities(digest));
+            Some(FileEntry {
+                filename: filename.to_string(),
+                sha256,
+                requires_python,
+            })
+        })
+        .collect()
 }
 
 /// Merge upstream and local file lists.
 ///
 /// Local entries take precedence (they have verified hashes from storage).
+/// Local files inherit a missing Python constraint from the first upstream listing them.
 /// Upstream entries are added only if no local file with the same name exists.
 fn merge_file_lists(upstream: Vec<FileEntry>, local: &[FileEntry]) -> Vec<FileEntry> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut result = Vec::with_capacity(upstream.len() + local.len());
+    let mut upstream_by_name = std::collections::HashMap::new();
+    for f in &upstream {
+        // Upstream names keep the percent-encoding of their link; stored names are decoded.
+        let name = percent_encoding::percent_decode_str(&f.filename).decode_utf8_lossy();
+        upstream_by_name.entry(name).or_insert(f);
+    }
 
     // Local first (highest precedence). Dedup local against itself too: storage
     // listings are unique by construction, but keep the merge total so the output
@@ -1515,6 +1704,11 @@ fn merge_file_lists(upstream: Vec<FileEntry>, local: &[FileEntry]) -> Vec<FileEn
     for f in local {
         if seen.insert(f.filename.clone()) {
             result.push(FileEntry {
+                requires_python: f.requires_python.clone().or_else(|| {
+                    upstream_by_name
+                        .get(f.filename.as_str())
+                        .and_then(|upstream| upstream.requires_python.clone())
+                }),
                 filename: f.filename.clone(),
                 sha256: f.sha256.clone(),
             });
@@ -1559,39 +1753,27 @@ struct IndexedFile {
 }
 
 fn find_file_url(html: &str, target_filename: &str, page_url: &str) -> Option<IndexedFile> {
-    let mut remaining = html;
-
-    while let Some(href_start) = remaining.find("href=\"") {
-        remaining = &remaining[href_start + 6..];
-
-        if let Some(href_end) = remaining.find('"') {
-            let url = &remaining[..href_end];
-
-            if let Some(filename) = extract_filename(url) {
-                // Index hrefs percent-encode characters such as '+' (PyTorch's
-                // "+cu124" -> "%2Bcu124"); the requested filename arrives already
-                // decoded, so compare decoded forms. The URL itself is returned
-                // unchanged — it must stay encoded to fetch from the upstream (#664).
-                let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-                if decoded.as_ref() == target_filename {
-                    let (raw, fragment) = url.split_once('#').unwrap_or((url, ""));
-                    let sha256 = fragment
-                        .strip_prefix("sha256=")
-                        .map(|digest| digest.to_ascii_lowercase());
-                    // Resolve relative URLs against the page URL (#877).
-                    let url = if raw.starts_with("http://") || raw.starts_with("https://") {
-                        raw.to_string()
-                    } else {
-                        reqwest::Url::parse(page_url)
-                            .ok()
-                            .and_then(|base| base.join(raw).ok())
-                            .map_or_else(|| raw.to_string(), |u| u.to_string())
-                    };
-                    return Some(IndexedFile { url, sha256 });
-                }
+    for (url, _) in upstream_links(html) {
+        if let Some(filename) = extract_filename(url) {
+            // Index hrefs percent-encode characters such as '+' (PyTorch's
+            // "+cu124" -> "%2Bcu124"); compare decoded names but keep the URL encoded.
+            let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+            if decoded.as_ref() == target_filename {
+                let (raw, fragment) = url.split_once('#').unwrap_or((url, ""));
+                let sha256 = fragment
+                    .strip_prefix("sha256=")
+                    .map(|digest| digest.to_ascii_lowercase());
+                // Resolve relative URLs against the page URL (#877).
+                let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_string()
+                } else {
+                    reqwest::Url::parse(page_url)
+                        .ok()
+                        .and_then(|base| base.join(raw).ok())
+                        .map_or_else(|| raw.to_string(), |u| u.to_string())
+                };
+                return Some(IndexedFile { url, sha256 });
             }
-
-            remaining = &remaining[href_end..];
         }
     }
 
@@ -2042,10 +2224,12 @@ mod tests {
     #[test]
     fn test_merge_disjoint() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0-cp314-cp314-linux_x86_64.whl".to_string(),
             sha256: Some("uuu".to_string()),
         }];
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0-cp310-cp310-linux_x86_64.whl".to_string(),
             sha256: Some("lll".to_string()),
         }];
@@ -2059,10 +2243,12 @@ mod tests {
     #[test]
     fn test_merge_local_wins_on_duplicate() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("upstream-hash".to_string()),
         }];
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("local-verified-hash".to_string()),
         }];
@@ -2074,6 +2260,7 @@ mod tests {
     #[test]
     fn test_merge_empty_upstream() {
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: None,
         }];
@@ -2084,6 +2271,7 @@ mod tests {
     #[test]
     fn test_merge_empty_local() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("hash".to_string()),
         }];
@@ -2104,14 +2292,17 @@ mod tests {
         // be deduped to a single entry, and A wins.
         let upstream = vec![
             FileEntry {
+                requires_python: None,
                 filename: "torch-1.0.whl".to_string(),
                 sha256: Some("from-A".to_string()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "torch-1.0.whl".to_string(),
                 sha256: Some("from-B".to_string()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "torchvision-1.0.whl".to_string(),
                 sha256: Some("from-B".to_string()),
             },
@@ -2142,11 +2333,11 @@ mod tests {
         ) {
             let upstream: Vec<FileEntry> = upstream_names
                 .iter()
-                .map(|n| FileEntry { filename: n.clone(), sha256: None })
+                .map(|n| FileEntry { requires_python: None, filename: n.clone(), sha256: None })
                 .collect();
             let local: Vec<FileEntry> = local_names
                 .iter()
-                .map(|n| FileEntry { filename: n.clone(), sha256: Some("L".to_string()) })
+                .map(|n| FileEntry { requires_python: None, filename: n.clone(), sha256: Some("L".to_string()) })
                 .collect();
             let merged = merge_file_lists(upstream, &local);
             // No filename appears twice.
@@ -3393,6 +3584,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_uses_hashes_not_digests() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abcdef1234567890".into()),
         }];
@@ -3418,6 +3610,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_meta_api_version() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: None,
         }];
@@ -3458,6 +3651,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_hashes_present_as_empty_object_when_none() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: None,
         }];
@@ -3493,6 +3687,7 @@ mod spec_conformance_tests {
         let files: Vec<FileEntry> = specs
             .iter()
             .map(|(name, sha)| FileEntry {
+                requires_python: None,
                 filename: (*name).into(),
                 sha256: sha.map(str::to_string),
             })
@@ -3554,10 +3749,12 @@ mod spec_conformance_tests {
     fn test_pep691_urls_point_to_nora() {
         let files = vec![
             FileEntry {
+                requires_python: None,
                 filename: "pkg-1.0.tar.gz".into(),
                 sha256: Some("aaa".into()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "pkg-2.0.whl".into(),
                 sha256: Some("bbb".into()),
             },
@@ -3587,10 +3784,12 @@ mod spec_conformance_tests {
     fn test_html_urls_point_to_nora_no_upstream_leak() {
         let files = vec![
             FileEntry {
+                requires_python: None,
                 filename: "requests-2.31.0.tar.gz".into(),
                 sha256: Some("aaa111".into()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "requests-2.31.0-py3-none-any.whl".into(),
                 sha256: Some("bbb222".into()),
             },
@@ -3620,6 +3819,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_trailing_slash_handling() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abc".into()),
         }];
@@ -3672,6 +3872,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_response_round_trip() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abc123".into()),
         }];
@@ -4010,6 +4211,43 @@ mod hash_marker_tests {
             .await
             .unwrap();
         assert_eq!(markers, vec![hash_marker_key("reup", filename, &current)]);
+        let body = html_index(&ctx, "reup").await;
+        assert!(
+            body.contains(current.as_str()) && !body.contains(stale.as_str()),
+            "{body}"
+        );
+    }
+
+    /// An upload replaces a file whose marker is still there while the markers of the file
+    /// cannot be listed: the old marker cannot be removed, and must not stay the only one, or the
+    /// index would serve the old digest for the new bytes once the store answers again.
+    #[tokio::test]
+    async fn upload_while_markers_cannot_be_listed_never_leaves_the_old_digest_alone() {
+        use crate::test_helpers::{create_test_context_with_storage_and_config, outage_storage};
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, |_| {});
+        let filename = "reup-1.0-py3-none-any.whl";
+        let stale = digest(b"earlier bytes");
+        ctx.state
+            .storage
+            .put(&hash_marker_key("reup", filename, &stale), b"")
+            .await
+            .unwrap();
+        outage.fail_listings_of(&format!("{HASH_MARKER_PREFIX}reup/{filename}/"));
+
+        let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/simple/",
+            vec![("content-type", content_type.as_str())],
+            upload_body("reup", "1.0", filename, b"current bytes"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        outage.end();
+
+        let current = digest(b"current bytes");
         let body = html_index(&ctx, "reup").await;
         assert!(
             body.contains(current.as_str()) && !body.contains(stale.as_str()),
@@ -4661,7 +4899,7 @@ mod release_age_without_the_json_index {
     }
 
     fn hour_ago() -> String {
-        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+        crate::datetime::ago(3600).rfc3339()
     }
 
     #[tokio::test]
@@ -5072,5 +5310,870 @@ mod upstream_index_digest {
         for key in [format!("pypi/hm/{FILE}"), format!("pypi/hm/{FILE}.sha256")] {
             assert!(stored.contains(&key), "control: {key} not in {stored:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+    use axum::http::StatusCode;
+
+    fn pypi_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.pypi.proxies = serde_json::from_value(serde_json::json!([up])).unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_name_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/simple/ev{s}il/"));
+            uris.push(format!("/simple/ev{s}il/ev{s}il-1.0.tar.gz"));
+        }
+        assert_refused("pypi", &uris, pypi_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn file_name_with_a_smuggled_byte_is_refused() {
+        // A file name with a byte the URL parser drops or cuts at is a bad name: 400, before storage
+        // or the upstream. The project name here is clean, so the file name is what refuses.
+        let files: Vec<String> = SMUGGLED
+            .iter()
+            .map(|s| format!("/simple/evil/ev{s}il-1.0.tar.gz"))
+            .collect();
+        assert_refused("pypi file", &files, pypi_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn legitimate_name_still_reaches_upstream() {
+        assert_served_upstream("pypi", "/simple/My_Pkg.name/", pypi_proxy).await;
+    }
+
+    /// Every file name the measured pip corpus (`packaging` 26.2, `testdata/pypi/file-versions.tsv`)
+    /// takes as a candidate, case, or egg, and that is ASCII, has the characters a file name holds:
+    /// none may be refused.
+    /// (The extension gate, `served_extension`, is older than this check and is not measured here.)
+    #[test]
+    fn every_corpus_accepted_file_name_is_accepted() {
+        let corpus = include_str!("../../testdata/pypi/file-versions.tsv");
+        let refused: Vec<&str> = corpus
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .filter(|cols| {
+                matches!(
+                    cols.get(2),
+                    Some(&"candidate") | Some(&"case") | Some(&"egg")
+                )
+            })
+            .filter_map(|cols| cols.get(1).copied())
+            // Names with Unicode lookalikes (a Cyrillic `К` in `FlasK`) are fuzz inputs: PyPI
+            // file names are ASCII, and `validate_storage_key` refuses non-ASCII keys anyway.
+            .filter(|file| file.is_ascii())
+            .filter(|file| !super::has_pypi_filename_chars(file))
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "legitimate file names refused: {refused:?}"
+        );
+    }
+
+    /// A multipart upload form (`:action`, `name`, `version`, `content`) as `twine` posts it.
+    fn upload_form(name: &str) -> (String, Vec<u8>) {
+        let b = "NORA-URL-FOLD-BOUNDARY";
+        let form = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"evil-1.0.0.tar.gz\"\r\n\
+Content-Type: application/octet-stream\r\n\r\nx\r\n--{b}--\r\n"
+        );
+        (
+            format!("multipart/form-data; boundary={b}"),
+            form.into_bytes(),
+        )
+    }
+
+    /// An upload whose project name holds a byte the upstream URL drops or cuts at is refused
+    /// with a 400 before anything is stored (the storage key would hold that byte).
+    #[tokio::test]
+    async fn upload_name_with_a_smuggled_byte_is_refused() {
+        for s in SMUGGLED {
+            let ctx = crate::test_helpers::create_test_context();
+            let (ctype, body) = upload_form(&format!("ev{s}il"));
+            let resp = crate::test_helpers::send_with_headers(
+                &ctx.app,
+                axum::http::Method::POST,
+                "/simple/",
+                vec![("content-type", ctype.as_str())],
+                body,
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "upload name ev{s}il"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_legitimate_name_is_accepted() {
+        let ctx = crate::test_helpers::create_test_context();
+        let (ctype, body) = upload_form("evil");
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            axum::http::Method::POST,
+            "/simple/",
+            vec![("content-type", ctype.as_str())],
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "legitimate upload refused");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cached_index_one_timeout_tests {
+    //! #1356: with files of its own to answer with, `/simple/<name>/` and the download of a cached
+    //! file answer within one proxy_timeout however the upstreams behave; uv gives up after 30 s.
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
+    use axum::http::{Method, StatusCode};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CACHED: &str = "six-1.16.0-py2.py3-none-any.whl";
+
+    async fn silent() -> MockServer {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&s)
+            .await;
+        s
+    }
+
+    async fn cache_proxied(ctx: &crate::test_helpers::TestContext) {
+        ctx.state
+            .storage
+            .put(&format!("pypi/six/{CACHED}"), b"wheel")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cached_index_answers_within_one_timeout_when_the_upstream_is_silent() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 2;
+        });
+        cache_proxied(&ctx).await;
+        for accept in ["text/html", "application/vnd.pypi.simple.v1+json"] {
+            let start = Instant::now();
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/simple/six/",
+                vec![("accept", accept)],
+                Vec::new(),
+            )
+            .await;
+            let took = start.elapsed();
+            assert_eq!(resp.status(), StatusCode::OK, "{accept}");
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            assert!(body.contains(CACHED), "{accept}: {body}");
+            assert!(
+                took < Duration::from_secs(3),
+                "{accept}: answered after {took:?}"
+            );
+        }
+    }
+
+    /// `cached_index_wait` bounds the wait, not `proxy_timeout`: the default 30 s timeout equals
+    /// uv's own, so waiting for it would still fail the client.
+    #[tokio::test]
+    async fn the_cached_wait_bounds_the_answer_below_proxy_timeout() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 30;
+            cfg.pypi.cached_index_wait = 1;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/simple/six/",
+            vec![("accept", "text/html")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "answered after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_cached_wait_defaults_to_ten_seconds() {
+        assert_eq!(crate::config::PypiConfig::default().cached_index_wait, 10);
+    }
+
+    #[tokio::test]
+    async fn a_silent_mirror_does_not_hold_back_one_that_answers() {
+        let a = silent().await;
+        let b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/six/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<html><body><a href=\"https://b.invalid/six-1.17.0-py2.py3-none-any.whl\">six-1.17.0-py2.py3-none-any.whl</a></body></html>",
+            ))
+            .mount(&b)
+            .await;
+        let (ua, ub) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxies = serde_json::from_value(serde_json::json!([ua, ub])).unwrap();
+            cfg.pypi.proxy_timeout = 2;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/simple/six/",
+            vec![("accept", "text/html")],
+            Vec::new(),
+        )
+        .await;
+        let took = start.elapsed();
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(
+            body.contains("six-1.17.0-py2.py3-none-any.whl"),
+            "the answering mirror is merged: {body}"
+        );
+        assert!(took < Duration::from_secs(3), "answered after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cached_file_with_trusted_dates_downloads_within_one_timeout() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 2;
+            cfg.server.trust_upstream_dates = true;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            &format!("/simple/six/{CACHED}"),
+            vec![],
+            Vec::new(),
+        )
+        .await;
+        let took = start.elapsed();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(took < Duration::from_secs(3), "downloaded after {took:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod uploaded_project_owned_tests {
+    //! An upload makes the project NORA's own (variant A): from it on, the index, the dates and the
+    //! downloads of the name come from the uploaded files only, and a proxy-cache write that was
+    //! already on its way does not replace an uploaded file.
+    use super::local_index_cost_tests::{upload_body, BOUNDARY};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const OPERATOR_WHEEL: &str = "corp_lib-1.0.0-py3-none-any.whl";
+    const UPSTREAM_WHEEL: &str = "corp_lib-2.0.0-py3-none-any.whl";
+
+    async fn upload(app: &axum::Router, filename: &str, content: &[u8]) -> StatusCode {
+        let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
+        let body = upload_body("corp-lib", "1.0.0", filename, content);
+        send_with_headers(
+            app,
+            Method::POST,
+            "/simple/",
+            vec![("content-type", content_type.as_str())],
+            body,
+        )
+        .await
+        .status()
+    }
+
+    /// Wait until the upstream has been asked for `file`: the download has then decided the file
+    /// is proxied and waits for its bytes (no timing guess).
+    async fn file_asked(upstream: &MockServer, file: &str) {
+        for _ in 0..200 {
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            if asked.iter().any(|r| r.url.path().ends_with(file)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the download never asked the upstream for {file}");
+    }
+
+    async fn name_requests(upstream: &MockServer) -> usize {
+        upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().contains("corp"))
+            .count()
+    }
+
+    /// The measured path (1.4.7-1.4.10): an operator's 1.0.0 and the upstream's 2.0.0 under one
+    /// name were both listed, and pip installed the upstream's 2.0.0.
+    #[tokio::test]
+    async fn an_upload_makes_the_name_own_and_the_upstream_is_no_longer_asked() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"{}/files/{UPSTREAM_WHEEL}\">{UPSTREAM_WHEEL}</a></body></html>",
+                "https://upstream.invalid"
+            )))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+
+        assert_eq!(
+            upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
+            StatusCode::OK
+        );
+        let before = name_requests(&upstream).await;
+
+        for accept in ["text/html", "application/vnd.pypi.simple.v1+json"] {
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/simple/corp-lib/",
+                vec![("accept", accept)],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{accept}");
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            assert!(
+                body.contains(OPERATOR_WHEEL),
+                "{accept}: the uploaded file is listed: {body}"
+            );
+            assert!(
+                !body.contains(UPSTREAM_WHEEL),
+                "{accept}: the upstream's file of the same name must not be listed: {body}"
+            );
+        }
+        assert_eq!(
+            name_requests(&upstream).await,
+            before,
+            "after the upload the upstream is not asked for the name"
+        );
+    }
+
+    /// A proxy-cache write of another file that started before the upload writes nothing into the
+    /// project once it is hosted (the cache re-reads ownership under the lock).
+    #[tokio::test]
+    async fn a_cache_write_in_flight_writes_nothing_into_a_project_an_upload_claimed() {
+        let other = "corp_lib-0.9.0-py3-none-any.whl";
+        let upstream = MockServer::start().await;
+        let file_url = format!("{}/files/{other}", upstream.uri());
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"{file_url}\">{other}</a></body></html>"
+            )))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/files/{other}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"upstream".to_vec())
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+
+        let app = ctx.app.clone();
+        let get = tokio::spawn(async move {
+            send_with_headers(
+                &app,
+                Method::GET,
+                &format!("/simple/corp-lib/{other}"),
+                vec![],
+                Vec::new(),
+            )
+            .await
+            .status()
+        });
+        file_asked(&upstream, other).await;
+        assert_eq!(
+            upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
+            StatusCode::OK
+        );
+        let _ = get.await.unwrap();
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        assert!(
+            ctx.state
+                .storage
+                .stat(&format!("pypi/corp-lib/{other}"))
+                .await
+                .is_none(),
+            "the cache wrote an upstream file into a project the upload made hosted"
+        );
+    }
+
+    /// A proxy-cache write that started before the upload must not land on the uploaded file.
+    #[tokio::test]
+    async fn a_cache_write_in_flight_does_not_replace_an_uploaded_file() {
+        let upstream = MockServer::start().await;
+        let file_url = format!("{}/files/{OPERATOR_WHEEL}", upstream.uri());
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"{file_url}\">{OPERATOR_WHEEL}</a></body></html>"
+            )))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/files/{OPERATOR_WHEEL}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"upstream".to_vec())
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+
+        let app = ctx.app.clone();
+        let get = tokio::spawn(async move {
+            send_with_headers(
+                &app,
+                Method::GET,
+                &format!("/simple/corp-lib/{OPERATOR_WHEEL}"),
+                vec![],
+                Vec::new(),
+            )
+            .await
+            .status()
+        });
+        // The download has decided the file is proxied and waits for the upstream's bytes.
+        file_asked(&upstream, OPERATOR_WHEEL).await;
+        assert_eq!(
+            upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
+            StatusCode::OK
+        );
+        let _ = get.await.unwrap();
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        let stored = ctx
+            .state
+            .storage
+            .get(&format!("pypi/corp-lib/{OPERATOR_WHEEL}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            &stored[..],
+            b"operator",
+            "the late proxy-cache write replaced the uploaded file"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hash_marker_over_an_unlisted_directory {
+    //! When the markers already there cannot be listed, none of them is deleted — which are stale
+    //! is not known — and the new one is written: an earlier file's marker never stays the only
+    //! one, and the index reads the digest of a file with more than one from its sidecar.
+    use crate::test_helpers::mutation_probe;
+
+    #[tokio::test]
+    async fn the_marker_is_written_and_none_deleted_when_the_markers_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+        let sha = "a".repeat(64);
+        let prefix = format!("{}proj/proj-1.0.tar.gz/", super::HASH_MARKER_PREFIX);
+        probe.fail_listings_of(&prefix).await;
+        super::put_hash_marker(&storage, "proj", "proj-1.0.tar.gz", &sha).await;
+        assert_eq!(
+            probe.mutations().await,
+            vec![("put", format!("{prefix}{sha}"))]
+        );
+    }
+}
+
+#[cfg(test)]
+mod requires_python_tests {
+    use super::*;
+    use crate::test_helpers::{body_bytes, create_test_context_in_memory, send, send_with_headers};
+    use axum::http::Method;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Render parsed upstream links through the same serializers as the index handler.
+    async fn render(html: &str, json: bool) -> String {
+        let files = parse_upstream_files(html);
+        let response = if json {
+            versions_json_response("pkg", &files, "http://nora", &Default::default())
+        } else {
+            versions_html_response("pkg", &files, "http://nora")
+        };
+        String::from_utf8(body_bytes(response).await.to_vec()).unwrap()
+    }
+
+    /// HTML retains the decoded constraint with attribute escaping reapplied.
+    #[tokio::test]
+    async fn requires_python_html_round_trip() {
+        let html = render(
+            r#"<a href="../../files/pkg-1.0.tar.gz#sha256=abc" data-requires-python="&gt;=3.11,&lt;4">pkg</a>"#,
+            false,
+        ).await;
+        assert!(
+            html.contains(r#"data-requires-python="&gt;=3.11,&lt;4""#),
+            "{html}"
+        );
+        assert!(html.contains("/simple/pkg/pkg-1.0.tar.gz#sha256=abc"));
+    }
+
+    /// JSON carries the decoded constraint, never HTML entity text.
+    #[tokio::test]
+    async fn requires_python_json_round_trip() {
+        let body = render(
+            r#"<a href="pkg-1.0.tar.gz" data-requires-python="&gt;=3.11,&lt;4">pkg</a>"#,
+            true,
+        )
+        .await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["files"][0]["requires-python"], ">=3.11,<4");
+    }
+
+    /// Attribute order, case and quotes cannot attach a constraint to a neighboring link.
+    #[tokio::test]
+    async fn requires_python_attributes_stay_with_their_link() {
+        let body = render(
+            r#"<A DATA-REQUIRES-PYTHON = '&#62;=3.10' HREF = 'pkg-1.0.tar.gz'>one</A>
+            <a href="pkg-2.0.tar.gz">two</a>
+            <a href='pkg-3.0.tar.gz' title='a > b' data-requires-python='&#x3e;=3.12'>three</a>
+            <a data-requires-python="&lt;3">no file</a>
+            <a href="pkg-4.0.tar.gz">four</a>"#,
+            true,
+        )
+        .await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let files = json["files"].as_array().unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0]["requires-python"], ">=3.10");
+        assert!(files[1].get("requires-python").is_none());
+        assert_eq!(files[2]["requires-python"], ">=3.12");
+        assert!(files[3].get("requires-python").is_none());
+    }
+
+    /// Markup that is not well-formed costs at most its own link, never the ones after it.
+    #[test]
+    fn requires_python_malformed_markup_keeps_later_links() {
+        for middle in [
+            "<p>A & B</p>",
+            "<p>1 < 2</p>",
+            "x&nbsp;y",
+            "<!foo>",
+            "<!- open ->",
+            "<!-- open",
+            "<![CDATA[ x",
+            "<>",
+            "</ a>",
+            "<a>",
+            "<a href>none</a>",
+            "<a href='x' title='it's'>quote</a>",
+            "<abbr href=\"pkg-9.0.tar.gz\">not a link</abbr>",
+        ] {
+            let html = format!(
+                r#"<a href="pkg-1.0.tar.gz">1</a>{middle}<a href="pkg-2.0.tar.gz" data-requires-python="&gt;=3.9">2</a>"#
+            );
+            let files: Vec<_> = parse_upstream_files(&html)
+                .into_iter()
+                .map(|f| (f.filename, f.requires_python))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    ("pkg-1.0.tar.gz".to_string(), None),
+                    ("pkg-2.0.tar.gz".to_string(), Some(">=3.9".to_string())),
+                ],
+                "{middle}"
+            );
+        }
+        // A page cut off inside a tag ends the list without a panic.
+        for cut in [
+            "<a",
+            "<a ",
+            "<a href",
+            "<a href=",
+            "<a href=\"pkg-1.0.tar.gz",
+            "<a é=\"ü",
+        ] {
+            assert!(parse_upstream_files(cut).is_empty(), "{cut}");
+        }
+    }
+
+    proptest::proptest! {
+        /// No page makes the parser panic.
+        #[test]
+        fn requires_python_any_page_is_parsed(page in "[<>a href=dt\"'/&;#é-]{0,80}") {
+            let _ = parse_upstream_files(&page);
+        }
+
+        /// Without an attribute value left open, a link is listed whatever stands before it.
+        #[test]
+        fn requires_python_link_after_any_markup_is_listed(page in "[<>a hrefdt/&;#!é-]{0,80}") {
+            let html = format!("{page}><a href=\"last-1.0.tar.gz\">last</a>");
+            let files = parse_upstream_files(&html);
+            proptest::prop_assert_eq!(files.len(), 1, "{}", html);
+        }
+    }
+
+    /// An upstream digest cannot carry markup: the page lists links to this server only.
+    #[tokio::test]
+    async fn requires_python_digest_cannot_inject_a_link() {
+        for source in [
+            r#"<a href="pkg-1.0.tar.gz#sha256=abc&quot;&gt;&lt;a href=&quot;https://other.invalid/pkg-9.0.tar.gz&quot;&gt;">pkg</a>"#,
+            r#"<a href='pkg-1.0.tar.gz#sha256=abc"><a href="https://other.invalid/pkg-9.0.tar.gz">'>pkg</a>"#,
+        ] {
+            let html = render(source, false).await;
+            assert_eq!(html.matches("<a ").count(), 1, "{html}");
+            assert_eq!(html.matches("href=\"").count(), 1, "{html}");
+            assert!(
+                html.contains("/simple/pkg/pkg-1.0.tar.gz#sha256=abc&quot;&gt;&lt;a href=&quot;"),
+                "{html}"
+            );
+        }
+    }
+
+    /// A digest written with entities is published whole, not up to the first of them.
+    #[tokio::test]
+    async fn requires_python_digest_with_entities_is_whole() {
+        let digest = format!("abc{}", "d".repeat(61));
+        let source = format!(
+            r#"<a href="pkg-1.0.tar.gz#sha256=ab&#99;{}">pkg</a>"#,
+            "d".repeat(61)
+        );
+        assert!(render(&source, false)
+            .await
+            .contains(&format!("#sha256={digest}\"")));
+        let json: serde_json::Value = serde_json::from_str(&render(&source, true).await).unwrap();
+        assert_eq!(json["files"][0]["hashes"]["sha256"], digest.as_str());
+    }
+
+    /// A cached file keeps its constraint when the upstream percent-encodes the name.
+    #[test]
+    fn requires_python_merge_matches_percent_encoded_names() {
+        let upstream = parse_upstream_files(
+            r#"<a href="pkg-1.0%2Bcpu.tar.gz" data-requires-python="&gt;=3.11">pkg</a>"#,
+        );
+        let local = [FileEntry {
+            filename: "pkg-1.0+cpu.tar.gz".to_string(),
+            sha256: Some("abc".to_string()),
+            requires_python: None,
+        }];
+        let merged = merge_file_lists(upstream, &local);
+        assert!(merged
+            .iter()
+            .all(|f| f.requires_python.as_deref() == Some(">=3.11")));
+    }
+
+    /// A slash ends a tag name as a space does.
+    #[test]
+    fn requires_python_slash_after_the_tag_name() {
+        let html = r#"<a/href="pkg-1.0.tar.gz"/data-requires-python="&gt;=3.11">pkg</a>"#;
+        let files = parse_upstream_files(html);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].requires_python.as_deref(), Some(">=3.11"));
+    }
+
+    /// An attribute value without quotes ends at a space or at the end of the tag.
+    #[test]
+    fn requires_python_values_without_quotes() {
+        let html = "<a href=pkg-1.0.tar.gz data-requires-python=&gt;=3.9>1</a>\
+                    <a data-requires-python=&gt;=3.10 href=pkg-2.0.tar.gz>2</a>";
+        let files: Vec<_> = parse_upstream_files(html)
+            .into_iter()
+            .map(|f| (f.filename, f.requires_python))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("pkg-1.0.tar.gz".to_string(), Some(">=3.9".to_string())),
+                ("pkg-2.0.tar.gz".to_string(), Some(">=3.10".to_string())),
+            ]
+        );
+    }
+
+    /// Of a repeated attribute the first counts, as in HTML, for the index and the download.
+    #[test]
+    fn requires_python_first_of_a_repeated_attribute_counts() {
+        let html = r#"<a href="pkg-1.0.tar.gz" href="pkg-2.0.tar.gz" data-requires-python="&gt;=3.9" data-requires-python="&gt;=3.12">pkg</a>"#;
+        let files = parse_upstream_files(html);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "pkg-1.0.tar.gz");
+        assert_eq!(files[0].requires_python.as_deref(), Some(">=3.9"));
+        let page = "https://mirror.example/simple/pkg/";
+        assert!(find_file_url(html, "pkg-1.0.tar.gz", page).is_some());
+        assert!(find_file_url(html, "pkg-2.0.tar.gz", page).is_none());
+    }
+
+    /// Untrusted quotes and tags remain inside one attribute, and decoding occurs once.
+    #[tokio::test]
+    async fn requires_python_escapes_injection() {
+        let source = r#"<a href="pkg-1.0.tar.gz" data-requires-python="&gt;=3.11&quot; onmouseover=&quot;alert(1)&lt;script&gt;&apos;&amp;gt;">pkg</a>"#;
+        let html = render(source, false).await;
+        assert!(html.contains(r#"data-requires-python="&gt;=3.11&quot; onmouseover=&quot;alert(1)&lt;script&gt;&#39;&amp;gt;""#), "{html}");
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("\" onmouseover=\""));
+        let json: serde_json::Value = serde_json::from_str(&render(source, true).await).unwrap();
+        assert_eq!(
+            json["files"][0]["requires-python"],
+            ">=3.11\" onmouseover=\"alert(1)<script>'&gt;"
+        );
+    }
+
+    /// Downloads resolve the same quoted, case-insensitive links that the index lists.
+    #[test]
+    fn requires_python_links_remain_downloadable() {
+        let html = r#"<A DATA-REQUIRES-PYTHON='&gt;=3.11' HREF='../files/pkg-1.0.tar.gz#sha256=ABC'>pkg</A>"#;
+        assert_eq!(
+            find_file_url(html, "pkg-1.0.tar.gz", "https://mirror/simple/pkg/"),
+            Some(IndexedFile {
+                url: "https://mirror/simple/files/pkg-1.0.tar.gz".to_string(),
+                sha256: Some("abc".to_string()),
+            })
+        );
+    }
+
+    /// A missing attribute stays absent in both formats.
+    #[tokio::test]
+    async fn requires_python_absent_is_omitted() {
+        let source = r#"<a href="pkg-1.0.tar.gz">pkg</a>"#;
+        assert!(!render(source, false).await.contains("data-requires-python"));
+        let json: serde_json::Value = serde_json::from_str(&render(source, true).await).unwrap();
+        assert!(json["files"][0].get("requires-python").is_none());
+    }
+
+    /// Local hashes win while constraints follow the first upstream that lists the file.
+    #[tokio::test]
+    async fn requires_python_merge_preserves_hash_and_upstream_order() {
+        let local = parse_upstream_files(r#"<a href="pkg-1.0.tar.gz#sha256=aaa">pkg</a>"#);
+        for first in [r#" data-requires-python="&gt;=3.10""#, ""] {
+            let upstream = parse_upstream_files(&format!(
+                r#"<a href="pkg-1.0.tar.gz#sha256=bbb"{first}>pkg</a>
+                <a href="pkg-1.0.tar.gz#sha256=ccc" data-requires-python="&gt;=3.12">pkg</a>"#
+            ));
+            let merged = merge_file_lists(upstream, &local);
+            let response =
+                versions_json_response("pkg", &merged, "http://nora", &Default::default());
+            let json: serde_json::Value =
+                serde_json::from_slice(&body_bytes(response).await).unwrap();
+            assert_eq!(json["files"].as_array().unwrap().len(), 1);
+            assert_eq!(json["files"][0]["hashes"]["sha256"], "aaa");
+            if first.is_empty() {
+                assert!(json["files"][0].get("requires-python").is_none());
+            } else {
+                assert_eq!(json["files"][0]["requires-python"], ">=3.10");
+            }
+        }
+    }
+
+    /// A real proxy download makes a local file without losing its upstream constraint.
+    #[tokio::test]
+    async fn requires_python_survives_file_cache_and_repeated_index() {
+        let upstream = MockServer::start().await;
+        let content = b"cached distribution";
+        let digest = hex::encode(sha2::Sha256::digest(content));
+        Mock::given(method("GET"))
+            .and(path("/pkg/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<a href="../files/pkg-1.0.tar.gz#sha256={digest}" data-requires-python="&gt;=3.11">pkg</a>"#
+            )))
+            .mount(&upstream).await;
+        Mock::given(method("GET"))
+            .and(path("/files/pkg-1.0.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_in_memory(|cfg| cfg.pypi.proxy = Some(upstream.uri()));
+        // Existing date-cache records retain their original string-valued format.
+        ctx.state
+            .storage
+            .put(
+                "pypi/pkg/dates.json",
+                br#"{"pkg-1.0.tar.gz":"2020-01-01T00:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+        let response = send(&ctx.app, Method::GET, "/simple/pkg/pkg-1.0.tar.gz", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_bytes(response).await.as_ref(), content);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+        assert!(ctx
+            .state
+            .storage
+            .stat("pypi/pkg/pkg-1.0.tar.gz")
+            .await
+            .is_some());
+        for _ in 0..2 {
+            for accept in ["text/html", PEP691_JSON] {
+                let response = send_with_headers(
+                    &ctx.app,
+                    Method::GET,
+                    "/simple/pkg/",
+                    vec![("Accept", accept)],
+                    "",
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = body_bytes(response).await;
+                if accept == PEP691_JSON {
+                    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(json["files"][0]["requires-python"], ">=3.11");
+                    assert_eq!(json["files"][0]["hashes"]["sha256"], digest);
+                    assert_eq!(json["files"][0]["size"], content.len());
+                    assert_eq!(json["files"][0]["upload-time"], "2020-01-01T00:00:00Z");
+                } else {
+                    let html = String::from_utf8(bytes.to_vec()).unwrap();
+                    assert!(
+                        html.contains(r#"data-requires-python="&gt;=3.11""#),
+                        "{html}"
+                    );
+                    assert!(html.contains(&format!("#sha256={digest}")));
+                }
+            }
+        }
+        let response = send(&ctx.app, Method::GET, "/simple/pkg/pkg-1.0.tar.gz", "").await;
+        assert_eq!(body_bytes(response).await.as_ref(), content);
     }
 }

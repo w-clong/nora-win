@@ -55,6 +55,7 @@ pub fn imported_since(rt: RegistryType) -> u32 {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => 1,
     }
 }
@@ -84,6 +85,7 @@ pub fn compat(rt: RegistryType) -> Compat {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => Compat::Unsupported,
     }
 }
@@ -108,6 +110,7 @@ pub fn note(rt: RegistryType) -> &'static str {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => "no NORA import layout — will be skipped",
     }
 }
@@ -182,6 +185,7 @@ pub(super) fn action(rt: RegistryType, under: UnderKey) -> Action {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => Transfer,
     }
 }
@@ -221,6 +225,7 @@ pub(super) fn own_by(rt: RegistryType, key: &str) -> Own {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => Own::Unknown,
     }
 }
@@ -287,6 +292,7 @@ pub fn map_artifact(rt: RegistryType, art: &ArtifactRef) -> Mapping {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace => return Mapping::Skip("format not hosted by NORA import"),
     };
 
@@ -442,6 +448,7 @@ mod tests {
             (R::Rpm, [Transfer, Transfer, Transfer, Transfer]),
             (R::Deb, [Transfer, Transfer, Transfer, Transfer]),
             (R::Cpan, [Transfer, Transfer, Transfer, Transfer]),
+            (R::Composer, [Transfer, Transfer, Transfer, Transfer]),
             (R::HuggingFace, [Transfer, Transfer, Transfer, Transfer]),
         ];
         let states = [
@@ -539,6 +546,7 @@ mod tests {
             (R::Rpm, Unsupported, 1, false),
             (R::Deb, Unsupported, 1, false),
             (R::Cpan, Unsupported, 1, false),
+            (R::Composer, Unsupported, 1, false),
             (R::HuggingFace, Unsupported, 1, false),
         ];
         let rows: Vec<RegistryType> = table.iter().map(|row| row.0).collect();
@@ -685,13 +693,15 @@ mod tests {
     }
 
     #[test]
-    fn nupkg_maps_to_the_flat_container_key_a_client_reads() {
+    /// An imported .nupkg goes under its package's own prefix (#1210), the key the handler serves
+    /// a hosted version from: id and normalized version in lowercase.
+    fn nupkg_maps_to_the_hosted_key_the_handler_serves() {
         assert_eq!(
             map_artifact(
                 RegistryType::Nuget,
                 &art("nuget-local", "Corp.Lib/Corp.Lib.1.0.nupkg")
             ),
-            Mapping::Key("nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg".to_string())
+            Mapping::Key("nuget/hosted/corp.lib/1.0.0/corp.lib.1.0.0.nupkg".to_string())
         );
         assert_eq!(
             map_artifact(
@@ -699,13 +709,13 @@ mod tests {
                 &art("nuget-local", "Foo.2D.Bar.01.2.3-RC.1+git.nupkg")
             ),
             Mapping::Key(
-                "nuget/flatcontainer/foo.2d.bar/1.2.3-rc.1/foo.2d.bar.1.2.3-rc.1.nupkg".to_string()
+                "nuget/hosted/foo.2d.bar/1.2.3-rc.1/foo.2d.bar.1.2.3-rc.1.nupkg".to_string()
             )
         );
         // The directory that names the id decides where an id ends in digits.
         assert_eq!(
             map_artifact(RegistryType::Nuget, &art("r", "Lib.2/Lib.2.1.0.0.nupkg")),
-            Mapping::Key("nuget/flatcontainer/lib.2/1.0.0/lib.2.1.0.0.nupkg".to_string())
+            Mapping::Key("nuget/hosted/lib.2/1.0.0/lib.2.1.0.0.nupkg".to_string())
         );
         for skipped in ["Corp.Lib/Corp.Lib.1.0.0.snupkg", "Corp.Lib/Corp.Lib.nuspec"] {
             assert!(
